@@ -520,7 +520,7 @@ mod tests {
 
         let (to_add, to_remove) = diff(&current, &desired);
         assert_eq!(to_add.len(), 2);
-        assert!(to_remove.is_empty());
+        assert_eq!(to_remove, Vec::<IpNet>::new());
     }
 
     #[test]
@@ -530,8 +530,8 @@ mod tests {
         let desired = current.clone();
 
         let (to_add, to_remove) = diff(&current, &desired);
-        assert!(to_add.is_empty());
-        assert!(to_remove.is_empty());
+        assert_eq!(to_add, Vec::<IpNet>::new());
+        assert_eq!(to_remove, Vec::<IpNet>::new());
     }
 
     #[test]
@@ -543,7 +543,7 @@ mod tests {
         desired.insert(net("10.0.0.0/24"), gw("10.0.8.1"));
 
         let (to_add, to_remove) = diff(&current, &desired);
-        assert!(to_add.is_empty());
+        assert_eq!(to_add, Vec::<IpNet>::new());
         assert_eq!(to_remove, vec![net("10.1.0.0/16")]);
     }
 
@@ -556,7 +556,7 @@ mod tests {
 
         let (to_add, to_remove) = diff(&current, &desired);
         assert_eq!(to_add, vec![net("10.1.0.0/16")]);
-        assert!(to_remove.is_empty());
+        assert_eq!(to_remove, Vec::<IpNet>::new());
     }
 
     #[test]

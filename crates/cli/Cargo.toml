@@ -117,7 +117,7 @@ clap = { workspace = true }
 # feature yields a LevelFilter we feed to EnvFilter. RUST_LOG wins.
 clap-verbosity-flag = { version = "3", features = ["tracing"] }
 # `azvpn dns lookup` — direct DNS resolver for split-horizon checks.
-hickory-resolver = { version = "0.24", default-features = false, features = ["tokio-runtime", "system-config"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio"] }
 # Byte-size formatting for the `status` traffic line.
 humansize = "2"
 # Human-readable Duration for uptime / "N ago" lines.

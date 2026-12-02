@@ -41,7 +41,7 @@ pub enum Error {
     #[error("base64: {0}")]
     Base64(#[from] base64::DecodeError),
     #[error("dns resolver: {0}")]
-    DnsResolver(#[from] hickory_resolver::error::ResolveError),
+    DnsResolver(#[from] hickory_resolver::net::NetError),
 
     /// Linux `install-daemon` talks to `org.freedesktop.systemd1` over
     /// D-Bus to write + start the unit. `#[from]` so each call site

@@ -105,7 +105,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2.85.5
+      - uses: taiki-e/install-action@v2.90.12
         with:
           tool: cargo-machete
       - run: cargo machete
@@ -251,9 +251,12 @@ jobs:
           echo "AZVPN_SIGNING_KEY=/tmp/sign/key.pem"   >> "$GITHUB_ENV"
       - name: Build MSI
         id: msi
-        env:
-          SIGN_FLAG: ${{ env.HAS_SIGNING == 'true' && '--sign' || '' }}
-        run: cargo xtask release-windows $SIGN_FLAG --emit-ci-outputs
+        run: |
+          set -- --emit-ci-outputs
+          if [ "$HAS_SIGNING" = true ]; then
+            set -- "$@" --sign
+          fi
+          cargo xtask release-windows "$@"
       - uses: actions/upload-artifact@v5
         with:
           name: azvpn-msi-x86_64

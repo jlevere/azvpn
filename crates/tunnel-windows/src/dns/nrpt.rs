@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(rules[0].domains.len(), MAX_DOMAINS_PER_RULE);
         assert_eq!(rules[1].domains.len(), MAX_DOMAINS_PER_RULE);
         assert_eq!(rules[2].domains.len(), 20);
-        assert!(surplus.is_empty());
+        assert_eq!(surplus, Vec::<String>::new());
     }
 
     #[test]
@@ -523,7 +523,7 @@ mod tests {
         // 2 suffixes fit in one chunk, so 1 rule using the previous GUID.
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].id, "{aaa}");
-        assert!(surplus.is_empty());
+        assert_eq!(surplus, Vec::<String>::new());
     }
 
     #[test]
@@ -554,6 +554,6 @@ mod tests {
         assert_ne!(rules[1].id, "{aaa}");
         // GUID format check — should look like `{XXXX...XXXX}`.
         assert!(rules[1].id.starts_with('{') && rules[1].id.ends_with('}'));
-        assert!(surplus.is_empty());
+        assert_eq!(surplus, Vec::<String>::new());
     }
 }
