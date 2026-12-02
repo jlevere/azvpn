@@ -78,7 +78,7 @@ Run `azvpn --help` for the full command list, including Microsoft Graph queries.
 ## Platform notes
 
 - **Split DNS.** macOS uses per-domain files in `/etc/resolver`, Linux uses per-link settings with systemd-resolved, and Windows uses NRPT rules. On Linux hosts using the direct `/etc/resolv.conf` fallback, DNS changes are system-wide.
-- **Windows authentication.** Builds from `main` add device SSO (`--auth device-sso`) and certificate authentication from the user or machine Personal store (`--cert-store user` or `--cert-store machine`). These options are newer than v0.2.3. See the [roadmap](PLAN.md) for platform coverage and remaining validation.
+- **Windows authentication.** Version 0.3.0 adds device SSO (`--auth device-sso`) and certificate authentication from the user or machine Personal store (`--cert-store user` or `--cert-store machine`). See the [roadmap](PLAN.md) for platform coverage and remaining validation.
 
 ## Develop or embed
 
