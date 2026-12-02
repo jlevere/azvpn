@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use tracing::debug;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::wire::OwnedObjectPath;
 
 use super::{
     NEXT_STEPS_BANNER, check_executable, require_root, resolve_binary, wait_for_daemon_socket,

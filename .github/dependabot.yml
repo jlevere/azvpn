@@ -7,6 +7,8 @@ updates:
       day: monday
     open-pull-requests-limit: 10
     groups:
+      hickory-dns:
+        patterns: ["hickory-*"]
       patch-and-minor:
         update-types: [patch, minor]
 

@@ -504,10 +504,7 @@ impl PushOptions {
         // value is interpreted (netmask for subnet, peer for p2p). We
         // only consume `Ifconfig.local`; the openvpn child applies the
         // remote/mask itself. Recognise so it doesn't show up as an extra.
-        if token.starts_with("topology ") {
-            return true;
-        }
-        false
+        token.starts_with("topology ")
     }
 }
 

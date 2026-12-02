@@ -12,13 +12,8 @@ ignore = [
     # helper across the ecosystem. No exploitable surface — it just
     # joins identifiers at proc-macro time.
     "RUSTSEC-2024-0436",
-    # hickory-resolver CPU-exhaustion-during-message-encoding advisory.
-    # The vulnerable code path is on the *server* side (encoding
-    # responses with O(n²) name compression). We use hickory as a
-    # *client* (decoding responses, encoding small queries we
-    # construct ourselves with bounded names). Not exploitable in
-    # our usage; tracked for the next hickory bump.
-    "RUSTSEC-2026-0119",
+    { id = "RUSTSEC-2026-0542", reason = "Maintenance advisory. tarpc 0.38 requires humantime and has no newer release." },
+    { id = "RUSTSEC-2026-0543", reason = "Maintenance advisory. oauth2 5.0 requires chrono and has no newer release." },
 ]
 
 [licenses]
