@@ -1,19 +1,5 @@
-//! IPC surface shared by `azvpn` (CLI client) and `azvpnd` (root daemon).
+//! Wire protocol shared by the azvpn daemon and the `azvpn-client` library.
 //!
-//! Phase 1 of the daemon-split refactor — defines the [`AzvpnApi`] tarpc
-//! service trait plus the wire types it speaks in. No transport setup
-//! here; that lives in `azvpn-ipc::transport` (to be added in phase 3)
-//! and is constructed by the daemon and CLI at their respective ends.
-//!
-//! Wire-types live here rather than in `azvpn-core` because:
-//!
-//! - they need stable serde derives without coupling core's internal
-//!   types to network compatibility,
-//! - the CLI can compile against `azvpn-ipc` without pulling in core's
-//!   tunnel-side dependencies (`net-route`, `system-configuration`,
-//!   etc. — those stay in the daemon),
-//! - future GUI / mobile clients only need to depend on `azvpn-ipc`.
-
 //! Wire types live here. AAD tokens cross the IPC channel as plain
 //! `String` rather than `SecretString` because `secrecy` 0.10
 //! deliberately omits `Serialize` (the "you can't accidentally
@@ -118,7 +104,7 @@ pub trait AzvpnApi {
 /// access to wherever the user happens to keep their XML. `profile_label`
 /// is the user's path-as-typed, carried along purely for status / info
 /// display ("where did this come from").
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct UpRequest {
     pub profile: VpnProfile,
     pub profile_label: String,
@@ -138,6 +124,17 @@ pub struct UpRequest {
     /// per-user keyring cache.
     #[serde(default)]
     pub refresh_token: Option<String>,
+}
+
+// Profiles can contain a server secret, in addition to the two token fields.
+impl std::fmt::Debug for UpRequest {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("UpRequest")
+            .field("profile_label", &self.profile_label)
+            .field("verbose", &self.verbose)
+            .field("ephemeral", &self.ephemeral)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

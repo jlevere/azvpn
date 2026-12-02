@@ -2,17 +2,13 @@
 //! captured `PUSH_REPLY`. Pure formatting on the CLI side; the daemon
 //! owns the data.
 
-use azvpn_ipc::{PushOptions, PushedRoute};
+use azvpn_client::{Client, PushOptions, PushedRoute};
 
-use crate::daemon_client::connect_to_daemon;
 use crate::{Error, Result};
 
 pub async fn run() -> Result<()> {
-    let client = connect_to_daemon().await?;
-    let opts = client
-        .pushed(tarpc::context::current())
-        .await??
-        .ok_or(Error::Daemon(azvpn_ipc::IpcError::NotConnected))?;
+    let client = Client::connect().await?;
+    let opts = client.pushed().await?.ok_or(Error::NoPushReply)?;
     print(&opts);
     Ok(())
 }

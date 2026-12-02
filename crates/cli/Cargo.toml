@@ -108,7 +108,7 @@ gateways with Microsoft Entra ID (AAD) or certificate authentication.
 [dependencies]
 azvpn-auth = { workspace = true }
 azvpn-core = { workspace = true }
-azvpn-ipc = { workspace = true }
+azvpn-client = { workspace = true }
 azvpn-profile = { workspace = true }
 anyhow = "1"
 base64 = { workspace = true }
@@ -132,7 +132,6 @@ reqwest = { workspace = true }
 open = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tarpc = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

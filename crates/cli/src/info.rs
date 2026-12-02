@@ -2,15 +2,14 @@
 //! `InfoReport` (session + DNS + tunnel routes) with the CLI-side
 //! identity summary from the cached AAD token.
 
-use azvpn_ipc::{InfoReport, StatusReport, TunnelRoute};
+use azvpn_client::{Client, InfoReport, StatusReport, TunnelRoute};
 
 use crate::Result;
-use crate::daemon_client::connect_to_daemon;
 use crate::status::{format_uptime, print_target_intent};
 
 pub async fn run() -> Result<()> {
-    let client = connect_to_daemon().await?;
-    let report = client.info(tarpc::context::current()).await??;
+    let client = Client::connect().await?;
+    let report = client.info().await?;
     print(&report);
     Ok(())
 }

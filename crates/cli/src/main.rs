@@ -25,7 +25,6 @@ const LONG_VERSION: &str = shadow_rs::formatcp!(
 
 mod auth_flow;
 mod captive;
-mod daemon_client;
 mod dns;
 mod down;
 mod error;
@@ -243,6 +242,9 @@ async fn main() -> std::process::ExitCode {
             eprintln!("error: {e}");
             for cause in e.chain().skip(1) {
                 eprintln!("  caused by: {cause}");
+            }
+            if let Some(hint) = e.downcast_ref::<Error>().and_then(Error::hint) {
+                eprintln!("hint: {hint}");
             }
             std::process::ExitCode::FAILURE
         }

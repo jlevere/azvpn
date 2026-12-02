@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/cli",
+    "crates/client",
     "crates/core",
     "crates/daemon",
     "crates/ipc",
@@ -19,6 +20,7 @@ members = [
 # `cargo run -p xtask`, which is explicit-membership.
 default-members = [
     "crates/cli",
+    "crates/client",
     "crates/core",
     "crates/daemon",
     "crates/ipc",
@@ -36,10 +38,9 @@ edition = "2024"
 rust-version = "1.95.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/jlevere/azvpn"
-# Internal workspace crates are not published to crates.io — only the
-# `azvpn` CLI binary is the user-facing artifact, shipped as static
-# binary / .deb / .rpm. cargo-deny needs this to allow wildcard path
-# deps between workspace members.
+# Workspace crates are consumed via Git or path dependencies. Releases
+# distribute the CLI and daemon as platform packages. cargo-deny uses
+# this setting to allow wildcard path deps between workspace members.
 publish = false
 
 [workspace.dependencies]
@@ -172,6 +173,7 @@ tracing-appender = "0.2"
 # dtolnay-maintained crate that makes both compose.
 async-trait = "0.1"
 
+azvpn-client = { path = "crates/client" }
 azvpn-core = { path = "crates/core" }
 azvpn-ipc = { path = "crates/ipc" }
 azvpn-profile = { path = "crates/profile" }

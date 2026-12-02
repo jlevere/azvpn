@@ -5,16 +5,15 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use azvpn_client::{Client, StatusReport};
 use azvpn_core::target::{self, TargetState};
-use azvpn_ipc::StatusReport;
 use humansize::{BINARY, format_size};
 
 use crate::Result;
-use crate::daemon_client::connect_to_daemon;
 
 pub async fn run() -> Result<()> {
-    let client = connect_to_daemon().await?;
-    let report = client.status(tarpc::context::current()).await??;
+    let client = Client::connect().await?;
+    let report = client.status().await?;
     if let Some(r) = report {
         print(&r);
     } else {

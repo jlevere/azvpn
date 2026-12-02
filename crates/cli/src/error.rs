@@ -51,35 +51,13 @@ pub enum Error {
     Dbus(#[from] zbus::Error),
 
     // ---------- daemon IPC ----------
-    /// Couldn't open the daemon socket — typically the daemon isn't
-    /// running yet, or the user is using the wrong socket path. Has
-    /// its own variant (vs. wrapping the raw `io::Error`) so the CLI
-    /// can render an actionable suggestion instead of "No such file
-    /// or directory (os error 2)".
-    #[error(
-        "daemon socket at {path} isn't accepting connections — start the daemon with \
-         `sudo azvpn install-daemon`, or set AZVPND_SOCKET if it's listening elsewhere"
-    )]
-    DaemonNotRunning { path: std::path::PathBuf },
-    /// Daemon binary is stale relative to this CLI — wire shapes have
-    /// changed between releases and continuing would surface as a
-    /// cryptic "connection was already shutdown" once bincode fails to
-    /// decode the new request shape. Refuse early with a clear
-    /// reinstall instruction.
-    #[error(
-        "daemon is stale ({reason}) — reinstall with `sudo azvpn install-daemon` so the \
-         daemon binary matches this CLI"
-    )]
-    DaemonStale { reason: String },
-    /// Transport-level RPC error (socket disconnected, deadline, …).
-    #[error("daemon rpc: {0}")]
-    Rpc(#[from] tarpc::client::RpcError),
-    /// Application error surfaced by the daemon. Variants are defined
-    /// in `azvpn-ipc::IpcError`.
-    #[error("daemon: {0}")]
-    Daemon(#[from] azvpn_ipc::IpcError),
+    #[error(transparent)]
+    Client(#[from] azvpn_client::Error),
 
     // ---------- CLI-local failure modes ----------
+    #[error("no gateway push received for the current session")]
+    NoPushReply,
+
     /// `whoami` got a cache miss — no entry in the keyring (or 0600
     /// file on platforms without one).
     #[error("no cached token — run `azvpn login` to sign in")]
@@ -100,3 +78,26 @@ pub enum Error {
 
 /// Crate-wide `Result` type. Subcommand modules return `crate::Result<()>`.
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Client(azvpn_client::Error::Unavailable { .. }) => {
+                #[cfg(unix)]
+                {
+                    Some(
+                        "start the daemon with `sudo azvpn install-daemon`, or check AZVPND_SOCKET",
+                    )
+                }
+                #[cfg(windows)]
+                {
+                    Some("run `azvpn install-daemon` as Administrator")
+                }
+            }
+            Self::Client(azvpn_client::Error::IncompatibleVersion { .. }) => {
+                Some("reinstall the matching daemon with `azvpn install-daemon`")
+            }
+            _ => None,
+        }
+    }
+}
