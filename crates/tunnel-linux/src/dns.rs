@@ -272,6 +272,7 @@ trait Resolved {
     ///
     /// `addresses` is `a(iay)` — array of (address-family, raw-bytes)
     /// tuples. `AF_INET` gets 4 bytes, `AF_INET6` 16 bytes.
+    #[zbus(name = "SetLinkDNS")]
     fn set_link_dns(&self, ifindex: i32, addresses: Vec<(i32, Vec<u8>)>) -> zbus::Result<()>;
 
     /// Set the search/route-only domains for a link.
@@ -505,6 +506,39 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires systemd-resolved and a disposable interface with AZVPN_TEST_RESOLVED_IP"]
+    async fn resolved_installs_and_reverts_link_dns() {
+        let local = ip(&std::env::var("AZVPN_TEST_RESOLVED_IP").unwrap());
+        let index = find_ifindex_by_local_ip(local).unwrap();
+        let mut backend = ResolvedBackend::try_connect().await.unwrap();
+        let manager = ResolvedProxy::new(&backend.conn).await.unwrap();
+        let path: zbus::OwnedObjectPath = manager.inner().call("GetLink", &(index,)).await.unwrap();
+        let link: zbus::Proxy<'_> = zbus::proxy::Builder::new(&backend.conn)
+            .destination("org.freedesktop.resolve1")
+            .path(path)
+            .interface("org.freedesktop.resolve1.Link")
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+        let read_dns = || link.get_property::<Vec<(i32, Vec<u8>)>>("DNS");
+        let read_domains = || link.get_property::<Vec<(String, bool)>>("Domains");
+        assert_eq!(read_dns().await.unwrap(), []);
+        assert_eq!(read_domains().await.unwrap(), []);
+        backend
+            .apply(&[".vpn.example"], &[ip("192.0.2.53")], local)
+            .await
+            .unwrap();
+        let active_dns = read_dns().await.unwrap();
+        let domains = read_domains().await.unwrap();
+        backend.clear().await.unwrap();
+        assert_eq!(active_dns, [(libc::AF_INET, vec![192, 0, 2, 53])]);
+        assert_eq!(domains, [("vpn.example".to_string(), true)]);
+        assert_eq!(read_dns().await.unwrap(), []);
+        assert_eq!(read_domains().await.unwrap(), []);
     }
 
     #[test]
