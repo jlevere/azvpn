@@ -105,23 +105,12 @@ pub(super) fn build_auth_file(
              the device-code flow before invoking connect)"
                 .into(),
         )),
-        (AuthType::Certificate, _) => {
-            // Client cert auth needs the cert + private key wired into
-            // the openvpn config (or referenced from the OS keystore by
-            // thumbprint). Neither path is implemented; the daemon
-            // would silently spawn openvpn without credentials and
-            // hand back a confusing TLS error. Reject loud and clear.
-            //
-            // To unblock: either embed the cert+key inline by extending
-            // ConfigBuilder to emit <cert>/<key> blocks from
-            // <clientauth><cert><certificatedata>, or implement
-            // platform-specific keystore lookup by <hash>.
-            Err(Error::Other(
-                "client certificate auth is not yet implemented — \
-                 only AAD and username/password profiles can connect today"
-                    .into(),
-            ))
-        }
+        #[cfg(windows)]
+        (AuthType::Certificate, _) => Ok(None),
+        #[cfg(not(windows))]
+        (AuthType::Certificate, _) => Err(Error::Other(
+            "Personal-store certificate authentication requires Windows".into(),
+        )),
         (AuthType::UsernamePass | AuthType::Radius, _) => {
             let creds = profile.clientauth.usernamepass.as_ref().ok_or_else(|| {
                 Error::Other("usernamepass/radius auth requires <usernamepass> block".into())
@@ -234,15 +223,22 @@ mod tests {
     /// Cert client auth isn't wired into `ConfigBuilder` yet; reject up
     /// front rather than spawn openvpn without credentials.
     #[test]
-    fn cert_auth_errors_until_implemented() {
+    fn certificate_auth_uses_the_windows_store() {
         let profile = parse(
             r"<AzVpnProfile>
                 <serverlist><ServerEntry><fqdn>gw.example.com</fqdn></ServerEntry></serverlist>
                 <clientauth><type>cert</type></clientauth>
             </AzVpnProfile>",
         );
-        let err = build_auth_file(&profile, None).unwrap_err().to_string();
-        assert!(err.contains("certificate"));
+        #[cfg(windows)]
+        assert!(build_auth_file(&profile, None).unwrap().is_none());
+        #[cfg(not(windows))]
+        assert!(
+            build_auth_file(&profile, None)
+                .unwrap_err()
+                .to_string()
+                .contains("certificate")
+        );
     }
 
     #[test]

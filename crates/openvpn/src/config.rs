@@ -161,6 +161,21 @@ impl<'a> ConfigBuilder<'a> {
             self.management_addr.port()
         )
         .unwrap();
+        #[cfg(windows)]
+        if self.profile.clientauth.auth_type == azvpn_profile::AuthType::Certificate {
+            let store = self
+                .profile
+                .clientauth
+                .cert
+                .as_ref()
+                .map(|cert| cert.store)
+                .unwrap_or_default();
+            let selector = match store {
+                azvpn_profile::CertificateStore::User => "AZVPN-USER",
+                azvpn_profile::CertificateStore::Machine => "AZVPN-MACHINE",
+            };
+            writeln!(config, "cryptoapicert {selector}").unwrap();
+        }
         writeln!(config, "management-client").unwrap();
         writeln!(config, "management-hold").unwrap();
         if let Some(path) = self.auth_user_pass_file {

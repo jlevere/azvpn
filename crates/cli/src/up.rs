@@ -27,8 +27,30 @@ pub async fn run(
     verbose: bool,
     auth_mode: AuthMode,
     ephemeral: bool,
+    cert_store: Option<azvpn_profile::CertificateStore>,
+    cert_thumbprint: Option<String>,
 ) -> Result<()> {
-    let resolved = auth_flow::resolve_profile(profile_arg.as_deref())?;
+    let mut resolved = auth_flow::resolve_profile(profile_arg.as_deref(), auth_mode)?;
+    if cert_store.is_some() || cert_thumbprint.is_some() {
+        if resolved.profile.clientauth.auth_type != azvpn_profile::AuthType::Certificate {
+            return Err(azvpn_profile::Error::Validation(
+                "certificate selection requires a certificate profile".into(),
+            )
+            .into());
+        }
+        let cert = resolved
+            .profile
+            .clientauth
+            .cert
+            .get_or_insert_with(Default::default);
+        if let Some(store) = cert_store {
+            cert.store = store;
+        }
+        if let Some(hash) = cert_thumbprint {
+            cert.hash = Some(hash);
+        }
+        cert.validate_store_selector()?;
+    }
 
     // Hint-only captive-portal probe. Warns if the network looks
     // intercepted; doesn't block — false positives (corporate proxies,

@@ -9,7 +9,7 @@ use crate::Result;
 use crate::auth_flow::{self, AuthMode, SessionStrategy};
 
 pub async fn run(profile_arg: Option<String>, auth_mode: AuthMode) -> Result<()> {
-    let resolved = auth_flow::resolve_profile(profile_arg.as_deref())?;
+    let resolved = auth_flow::resolve_profile(profile_arg.as_deref(), auth_mode)?;
 
     if !matches!(resolved.profile.clientauth.auth_type, AuthType::Aad) {
         eprintln!(
@@ -23,6 +23,16 @@ pub async fn run(profile_arg: Option<String>, auth_mode: AuthMode) -> Result<()>
     // cached AT isn't enough — the user typed `login` to renew.
     auth_flow::acquire(&resolved.profile, auth_mode, SessionStrategy::AlwaysRenew).await?;
 
-    eprintln!("session refreshed. Run `azvpn up` to bring the tunnel up.");
+    if resolved
+        .profile
+        .clientauth
+        .aad
+        .as_ref()
+        .is_some_and(azvpn_profile::AadConfig::permits_saved_signin)
+    {
+        eprintln!("session refreshed. Run `azvpn up` to bring the tunnel up.");
+    } else {
+        eprintln!("sign-in verified. Run `azvpn up` to sign in for a tunnel session.");
+    }
     Ok(())
 }

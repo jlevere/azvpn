@@ -90,6 +90,12 @@ enum Command {
         /// single registered profile.
         #[arg(short, long)]
         profile: Option<String>,
+        /// Windows Personal certificate store (user or machine). Defaults to the profile setting, then user.
+        #[arg(long)]
+        cert_store: Option<azvpn_profile::CertificateStore>,
+        /// Select this client certificate when several identities match the profile.
+        #[arg(long)]
+        cert_thumbprint: Option<String>,
         /// Interactive AAD auth flow. `auto` picks browser when
         /// available, falls back to device-code on SSH / headless.
         #[arg(long, value_enum, default_value_t = up::AuthMode::Auto)]
@@ -249,7 +255,19 @@ async fn dispatch(command: Command, openvpn_verbose: bool) -> anyhow::Result<()>
             profile,
             auth,
             ephemeral,
-        } => up::run(profile, openvpn_verbose, auth, ephemeral).await?,
+            cert_store,
+            cert_thumbprint,
+        } => {
+            up::run(
+                profile,
+                openvpn_verbose,
+                auth,
+                ephemeral,
+                cert_store,
+                cert_thumbprint,
+            )
+            .await?;
+        }
         Command::Login { profile, auth } => login::run(profile, auth).await?,
         Command::Down { ephemeral } => down::run(ephemeral).await?,
         Command::Status => status::run().await?,

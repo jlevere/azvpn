@@ -54,9 +54,9 @@ official client gets wrong.
 | Wire-version handshake | ✓ | ✓ | ✓ |
 | Pre-emptive AAD refresh-token refresh | ✓ | ✓ | ✓ |
 | `azvpn login` first-class verb | ✓ | ✓ | ✓ |
-| Client-certificate auth | not started | not started | not started |
+| Client-certificate auth | not started | not started | user and machine Personal stores |
 | HA failover (`secondaryProfileName`) | blocked on test data | blocked | blocked |
-| Brokered auth (CompanyPortal / WAM) | not started | n/a | not started |
+| Brokered auth (CompanyPortal / WAM) | not started | n/a | silent WAM sign-in implemented, live Entra validation pending |
 | Packaging | Homebrew tap | `.deb`, `.rpm` | MSI (WiX) |
 | Code-signed binaries | unsigned | n/a | ✓ (Authenticode) |
 | CI matrix | green | green | green |
@@ -103,9 +103,8 @@ notes, lives in commit history (`docs/openvpn-gaps.md` predating the
   - *Tier B* — keystore lookup by thumbprint (`<hash>`). The
     realistic case. macOS uses `security-framework`
     (`SecItemCopyMatching` keyed on `kSecAttrCertificateThumbprint`);
-    Linux uses `cryptoki` or NSS; Windows uses `Crypt32`
-    (`CertFindCertificateInStore` with `CERT_FIND_HASH`).
-    ~500–1000 LOC per platform.
+    Linux would use `cryptoki` or NSS. Windows matches a Personal-store
+    certificate by thumbprint or issuer and signs with its CNG key.
   - Blocker: acquire a real cert-auth profile to test against.
 - **HA failover** (`<secondaryProfileName>` / `<highavailability>`).
   Parser already covers both fields. Blocked on (a) a real HA-paired
@@ -114,12 +113,9 @@ notes, lives in commit history (`docs/openvpn-gaps.md` predating the
   once, in the XML parser, with zero connection-logic references —
   the failover almost certainly happens at the UI layer, not the
   tunnel layer.
-- **Brokered auth.** WAM (Web Account Manager) on Windows /
-  CompanyPortal on managed macOS. Lowest-friction sign-in in MDM
-  environments; picks up device-bound primary refresh tokens; can
-  use Windows Hello or Touch ID. Cost: `windows-rs` WinRT bindings
-  or `MSAL.framework` Obj-C FFI. Workaround today is the system
-  browser via `open::that()` — strictly worse but functional.
+- **Brokered auth.** Windows requests tokens silently through WAM.
+  Validation on an Entra-joined desktop is pending. Managed macOS
+  still uses the system browser pending CompanyPortal integration.
 - **Commercial-cloud public-client GUID.** Open empirical question,
   low impact. We default to audience-as-client_id (`41b23e61-…`);
   the USGov FOCI variant (`51bb15d4-…`) was tried and reverted.

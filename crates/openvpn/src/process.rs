@@ -47,8 +47,12 @@ impl OpenVpnProcess {
         profile: &VpnProfile,
         auth_file: Option<&Path>,
         verbose: bool,
+        #[cfg(windows)] owner: Option<(&str, u32)>,
     ) -> Result<(Self, ManagementEndpoint), Error> {
-        Self::launch(binary, |addr| {
+        let command = Command::new(binary);
+        #[cfg(windows)]
+        let command = certificate_command(command, profile, owner)?;
+        Self::launch(command, |addr| {
             let mut builder = ConfigBuilder::new(profile, addr);
             if let Some(path) = auth_file {
                 builder = builder.auth_user_pass_file(path);
@@ -62,7 +66,7 @@ impl OpenVpnProcess {
     }
 
     async fn launch(
-        binary: &Path,
+        mut command: Command,
         config_for: impl FnOnce(std::net::SocketAddr) -> String,
     ) -> Result<(Self, ManagementEndpoint), Error> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -75,7 +79,7 @@ impl OpenVpnProcess {
             "{}echo {cookie}",
             config_for(listener.local_addr()?)
         )?;
-        let mut child = Command::new(binary)
+        let mut child = command
             .arg("--config")
             .arg(config.path())
             .arg("--suppress-timestamps")
@@ -144,6 +148,49 @@ impl OpenVpnProcess {
     }
 }
 
+#[cfg(windows)]
+fn certificate_command(
+    mut command: Command,
+    profile: &VpnProfile,
+    owner: Option<(&str, u32)>,
+) -> Result<Command, Error> {
+    for var in [
+        "AZVPN_CERT_CALLER_SID",
+        "AZVPN_CERT_CALLER_SESSION",
+        "AZVPN_CERT_THUMBPRINT",
+        "AZVPN_CERT_ISSUER",
+    ] {
+        command.env_remove(var);
+    }
+    if profile.clientauth.auth_type != azvpn_profile::AuthType::Certificate {
+        return Ok(command);
+    }
+    let cert = profile.clientauth.cert.clone().unwrap_or_default();
+    cert.validate_store_selector()
+        .map_err(|e| Error::Other(e.to_string()))?;
+    if cert.store == azvpn_profile::CertificateStore::User {
+        let (sid, session) = owner.ok_or_else(|| {
+            Error::Other(
+                "the user certificate store requires a signed-in caller; run azvpn up".into(),
+            )
+        })?;
+        command
+            .env("AZVPN_CERT_CALLER_SID", sid)
+            .env("AZVPN_CERT_CALLER_SESSION", session.to_string());
+    }
+    if let Some(hash) = cert.hash.filter(|s| !s.trim().is_empty()) {
+        let hash: String = hash
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+            .collect();
+        command.env("AZVPN_CERT_THUMBPRINT", hash);
+    }
+    if let Some(issuer) = cert.issuer.filter(|s| !s.trim().is_empty()) {
+        command.env("AZVPN_CERT_ISSUER", issuer);
+    }
+    Ok(command)
+}
+
 /// Surface early diagnostics from either pipe, including under Windows SCM.
 /// Once attached, the management stream supplies structured, filtered logs.
 /// Continue draining both pipes so a full buffer cannot stall the child.
@@ -171,7 +218,7 @@ mod tests {
     #[ignore = "set AZVPN_TEST_OPENVPN to a bundled OpenVPN binary"]
     async fn packaged_child_attaches_and_exits_on_management_close() {
         let binary = std::env::var_os("AZVPN_TEST_OPENVPN").expect("set AZVPN_TEST_OPENVPN");
-        let (mut child, endpoint) = OpenVpnProcess::launch(Path::new(&binary), |addr| {
+        let (mut child, endpoint) = OpenVpnProcess::launch(Command::new(&binary), |addr| {
             format!("dev null\nremote 127.0.0.1 9\nnobind\nifconfig-noexec\nroute-noexec\nmanagement {} {}\nmanagement-client\nmanagement-hold\n", addr.ip(), addr.port())
         }).await.unwrap();
         let mut peer = child.attach(endpoint).await.unwrap();
@@ -183,9 +230,11 @@ mod tests {
     #[tokio::test]
     async fn reports_child_exit_before_attachment() {
         let (mut child, endpoint) =
-            OpenVpnProcess::launch(&std::env::current_exe().unwrap(), |_| String::new())
-                .await
-                .unwrap();
+            OpenVpnProcess::launch(Command::new(std::env::current_exe().unwrap()), |_| {
+                String::new()
+            })
+            .await
+            .unwrap();
         // The Rust test runner exits on the child's OpenVPN-only options.
         assert!(matches!(
             child.attach(endpoint).await,
