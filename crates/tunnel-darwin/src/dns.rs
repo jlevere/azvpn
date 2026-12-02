@@ -148,8 +148,7 @@ impl DnsGuard {
     pub fn update(&mut self, suffixes: &[&str], dns_servers: &[IpAddr]) -> Result<(), Error> {
         let desired = normalize_suffixes(suffixes)?;
         if desired.is_empty() || dns_servers.is_empty() {
-            self.remove();
-            return Ok(());
+            return self.remove();
         }
 
         fs::create_dir_all(&self.resolver_dir).map_err(|e| Error::Io {
@@ -167,33 +166,37 @@ impl DnsGuard {
 
         for s in &desired {
             write_resolver_file(&self.resolver_dir, s, dns_servers)?;
+            self.written.insert(s.clone());
             info!(suffix = %s, servers = ?dns_servers, "wrote /etc/resolver entry");
         }
 
         // Drop any suffix from the prior session that's no longer
         // desired. Best-effort: if a foreign file has appeared on top
         // of one of our names since we wrote it, leave it alone.
-        for s in self.written.difference(&desired) {
-            remove_if_ours(&self.resolver_dir, s);
+        let stale: Vec<_> = self.written.difference(&desired).cloned().collect();
+        for s in stale {
+            remove_if_ours(&self.resolver_dir, &s)?;
+            self.written.remove(&s);
         }
-
-        self.written = desired;
         Ok(())
     }
 
-    /// Remove every resolver file this guard wrote, leaving foreign
-    /// files alone. Infallible — failures are logged at `warn!` but
-    /// the operation always proceeds. Idempotent.
-    pub fn remove(&mut self) {
-        for s in std::mem::take(&mut self.written) {
-            remove_if_ours(&self.resolver_dir, &s);
+    pub fn remove(&mut self) -> Result<(), Error> {
+        let mut first_error = None;
+        for suffix in std::mem::take(&mut self.written) {
+            if let Err(e) = remove_if_ours(&self.resolver_dir, &suffix) {
+                first_error.get_or_insert(e);
+            }
         }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
 impl Drop for DnsGuard {
     fn drop(&mut self) {
-        self.remove();
+        if let Err(e) = self.remove() {
+            warn!(error = %e, "could not remove resolver state on drop");
+        }
     }
 }
 
@@ -402,27 +405,20 @@ fn write_resolver_file(dir: &Path, suffix: &str, servers: &[IpAddr]) -> Result<(
 /// result: file missing → silent (raced with another remover); ours
 /// → delete; foreign → warn and skip. Read errors are also a skip
 /// with a warn so a transient `EACCES` doesn't take a file out.
-fn remove_if_ours(dir: &Path, suffix: &str) {
+fn remove_if_ours(dir: &Path, suffix: &str) -> Result<(), Error> {
     let path = dir.join(suffix);
-    match read_first_line(&path) {
-        Ok(None) => return,
-        Ok(Some(line)) if line.starts_with(MAGIC_HEADER_PREFIX) => {}
-        Ok(Some(_)) => {
-            warn!(path = %path.display(), "/etc/resolver entry no longer ours; leaving alone");
-            return;
-        }
-        Err(e) => {
-            warn!(
-                path = %path.display(),
-                error = %e,
-                "/etc/resolver header read failed; leaving alone",
-            );
-            return;
+    let header = read_first_line(&path).map_err(|source| Error::Io {
+        path: path.clone(),
+        source,
+    })?;
+    if header.is_some_and(|line| line.starts_with(MAGIC_HEADER_PREFIX)) {
+        match fs::remove_file(&path) {
+            Ok(()) => info!(%suffix, "removed resolver entry"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(Error::Io { path, source }),
         }
     }
-    if try_remove(&path) {
-        info!(suffix = %suffix, "removed /etc/resolver entry");
-    }
+    Ok(())
 }
 
 /// Convenience wrapper over [`read_first_line`] that swallows the

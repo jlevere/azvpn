@@ -9,8 +9,6 @@ mod nrpt;
 use std::io;
 use std::net::IpAddr;
 
-use tracing::warn;
-
 /// Owner of the live NRPT rules. Mirrors the macOS `DnsGuard` /
 /// Linux `DnsManager` shape so `azvpn-core::dns::new_manager` can
 /// box-and-go. Source of truth for which rules we own lives in the
@@ -58,16 +56,10 @@ impl DnsManager {
         S: AsRef<str>,
     {
         if !nrpt::dnscache_running() {
-            // NRPT is interpreted by the Windows DNS Client service.
-            // If it's disabled or stopped, our rules silently do
-            // nothing. Surface as a warning rather than fail — most
-            // hosts have it running, and `dnscache_running` is
-            // best-effort (treats lookup failure as "assume ok").
-            warn!(
-                "Windows DNS Client service (Dnscache) is not running; \
-                 NRPT split-DNS rules will be written but won't take effect \
-                 until Dnscache is enabled"
-            );
+            return Err(io::Error::other(
+                "Windows DNS Client service is stopped; split DNS cannot take effect",
+            )
+            .into());
         }
 
         // Load the GUIDs from any previous apply so we can reuse them.
@@ -77,13 +69,7 @@ impl DnsManager {
         // owned-set passed in is the *previous* live set; that's
         // exactly what we want so foreign rules show up as "non-us"
         // even if a previous apply added them under our brace.
-        self.write_as_gp = match nrpt::detect_gp_write_mode(&previous) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(error = %e, "couldn't probe GP NRPT key; assuming local-only");
-                false
-            }
-        };
+        self.write_as_gp = nrpt::detect_gp_write_mode(&previous)?;
 
         let (rules, surplus) = nrpt::build_rules(suffixes, servers, &previous);
         nrpt::apply_rules(&rules, &surplus, self.write_as_gp)?;
@@ -94,9 +80,7 @@ impl DnsManager {
     /// from the registry rather than the struct, so cleanup-on-crash
     /// works after a fresh process start. Named `revert` for the same
     /// trait-method-shadowing reason as `install`.
-    pub fn revert(&mut self) {
-        if let Err(e) = nrpt::clear_rules(self.write_as_gp) {
-            warn!(error = %e, "NRPT clear failed");
-        }
+    pub fn revert(&mut self) -> Result<(), Error> {
+        Ok(nrpt::clear_rules(self.write_as_gp)?)
     }
 }

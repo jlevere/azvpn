@@ -1,16 +1,4 @@
 //! Platform-agnostic DNS management interface.
-//!
-//! Each platform supplies an impl of [`DnsManager`] living in its own
-//! `tunnel-*` crate. The factory [`new_manager`] returns the right impl
-//! for the build target — callers (the connect loop, eventually any
-//! GUI) work against the trait and never touch a platform crate
-//! directly.
-//!
-//! The trait is async because the Linux backend talks to
-//! systemd-resolved over D-Bus via `zbus` (also pure-Rust, see
-//! `feedback-no-shelling-out`). The macOS backend is synchronous
-//! `SCDynamicStore` writes wrapped in an `async fn` — zero overhead,
-//! one uniform call site.
 
 use std::net::IpAddr;
 
@@ -23,37 +11,21 @@ pub enum Error {
     #[error("dns: {0}")]
     Operation(String),
 
-    /// Platform impl isn't implemented yet (Windows stub).
+    /// DNS management is unavailable on this platform.
     #[error("dns: not implemented for this platform")]
     NotImplemented,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Inputs the platform-specific impl needs beyond just "what DNS to
-/// install." Today: the tunnel-local IP, used by Linux to identify
-/// which interface to scope `SetLinkDNS` to via systemd-resolved (the
-/// macOS impl ignores it — `SCDynamicStore` writes a global
-/// supplemental entry that doesn't need per-interface targeting).
-///
-/// Kept as a struct rather than a positional arg so we can extend it
-/// (e.g. interface name hint, MTU) without rewriting the trait
-/// signature.
+/// Linux uses the tunnel-local IP to identify the link for systemd-resolved.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DnsApplyCtx {
     pub tunnel_local: Option<IpAddr>,
 }
 
-/// Apply or clear supplemental match-domain → DNS-server mappings on the
-/// host. Implementations own any platform handles (`SCDynamicStore` on
-/// macOS, `zbus::Connection` to systemd-resolved on Linux, NRPT rule
-/// IDs on Windows) and clean them up via [`Drop`] as a best-effort
-/// tripwire — the canonical teardown path is [`clear`](Self::clear).
-///
-/// `apply` is idempotent: first call installs, subsequent calls
-/// replace. `clear` removes whatever's live. Dropping the manager has
-/// the same observable effect as a final `clear` plus releasing
-/// platform resources.
+/// Manage the session's split DNS settings. The supervisor explicitly awaits
+/// `clear` so it can report any teardown error to the caller.
 #[async_trait]
 pub trait DnsManager: Send {
     /// Install or replace the active DNS settings.
@@ -72,7 +44,7 @@ pub trait DnsManager: Send {
     ) -> Result<()>;
 
     /// Remove any live DNS settings this manager owns. Idempotent.
-    async fn clear(&mut self);
+    async fn clear(&mut self) -> Result<()>;
 }
 
 /// Return the platform-appropriate [`DnsManager`] impl. Each platform
@@ -93,13 +65,11 @@ impl DnsManager for azvpn_tunnel_darwin::DnsGuard {
         servers: &[IpAddr],
         _ctx: &DnsApplyCtx,
     ) -> Result<()> {
-        // SCDynamicStore writes are synchronous and cheap (~ms). Wrap
-        // in the async signature; no runtime cost.
         self.update(suffixes, servers)
             .map_err(|e| Error::Operation(e.to_string()))
     }
-    async fn clear(&mut self) {
-        self.remove();
+    async fn clear(&mut self) -> Result<()> {
+        self.remove().map_err(|e| Error::Operation(e.to_string()))
     }
 }
 
@@ -121,8 +91,10 @@ impl DnsManager for azvpn_tunnel_linux::DnsManager {
             .await
             .map_err(|e| Error::Operation(e.to_string()))
     }
-    async fn clear(&mut self) {
-        self.revert().await;
+    async fn clear(&mut self) -> Result<()> {
+        self.revert()
+            .await
+            .map_err(|e| Error::Operation(e.to_string()))
     }
 }
 
@@ -146,8 +118,8 @@ impl DnsManager for azvpn_tunnel_windows::DnsManager {
         self.install(suffixes, servers)
             .map_err(|e| Error::Operation(e.to_string()))
     }
-    async fn clear(&mut self) {
-        self.revert();
+    async fn clear(&mut self) -> Result<()> {
+        self.revert().map_err(|e| Error::Operation(e.to_string()))
     }
 }
 
@@ -168,5 +140,7 @@ impl DnsManager for NoopManager {
     async fn apply(&mut self, _: &[&str], _: &[IpAddr], _: &DnsApplyCtx) -> Result<()> {
         Err(Error::NotImplemented)
     }
-    async fn clear(&mut self) {}
+    async fn clear(&mut self) -> Result<()> {
+        Ok(())
+    }
 }

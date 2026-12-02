@@ -1,11 +1,8 @@
 //! Connect lifecycle — loads the profile, spawns openvpn, watches the
 //! management interface, applies DNS and routes.
 //!
-//! Auth is **not** this layer's job. The caller (CLI today, daemon
-//! eventually) hands in a pre-acquired AAD access token — running the
-//! device-code flow, prompting the user, opening a browser, and
-//! managing the token cache are all user-session concerns. Certificate
-//! profiles pass `None` for the token; AAD profiles must supply one.
+//! The daemon supplies a pre-acquired access token for AAD profiles.
+//! Certificate profiles pass `None`.
 //!
 //! Internally the module is split into:
 //!
@@ -17,14 +14,12 @@
 //! orchestration that ties them together.
 
 use std::future::Future;
-use std::io::Write as _;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use azvpn_openvpn::{
-    ConfigBuilder, Event, LogLevel, OpenVpnConfig, OpenVpnProcess, PushOptions, Realm, VpnState,
+    Event, LogLevel, ManagementClient, OpenVpnProcess, PushOptions, Realm, VpnState,
 };
 use azvpn_profile::VpnProfile;
 use tokio::sync::watch;
@@ -35,7 +30,6 @@ use crate::dns;
 use crate::metrics::{ByteSample, ConnectionMetrics, throughput_between};
 use crate::netmon::NetMon;
 use crate::route::RouteManager;
-use crate::session::RunningSession;
 use crate::{Error, Result};
 
 mod apply;
@@ -59,10 +53,9 @@ use watchdog::Watchdog;
 /// `~/Downloads`.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    pub profile: VpnProfile,
+    pub profile: Arc<VpnProfile>,
     pub profile_label: String,
     pub openvpn_binary: PathBuf,
-    pub mgmt_addr: SocketAddr,
     pub verbose: bool,
 }
 
@@ -91,14 +84,23 @@ pub type BearerRefresh = Arc<
 pub enum ConnectionStatus {
     Idle,
     Connecting,
+    Configuring,
+    Ready {
+        local_ip: Option<std::net::IpAddr>,
+    },
+    Stopping,
     OpenVpn {
         state: VpnState,
         local_ip: Option<std::net::IpAddr>,
     },
-    Exited {
-        code: Option<i32>,
-    },
+    Stopped,
     Failed(String),
+}
+
+pub struct ConnectionUpdates {
+    pub status: watch::Sender<ConnectionStatus>,
+    pub pushed: watch::Sender<Option<PushOptions>>,
+    pub metrics: watch::Sender<ConnectionMetrics>,
 }
 
 /// Connect entry point. Drives `attempt()` under an exponential backoff
@@ -109,9 +111,7 @@ pub async fn run(
     opts: ConnectOptions,
     initial_token: Option<String>,
     refresh: Option<BearerRefresh>,
-    status_tx: watch::Sender<ConnectionStatus>,
-    pushed_tx: watch::Sender<Option<PushOptions>>,
-    metrics_tx: watch::Sender<ConnectionMetrics>,
+    updates: ConnectionUpdates,
     cancel: CancellationToken,
 ) -> Result<()> {
     // Root-CA check is a pure function of the profile; hoisted out of
@@ -128,34 +128,30 @@ pub async fn run(
             &opts,
             access_token.as_deref(),
             refresh.as_ref(),
-            &status_tx,
-            &pushed_tx,
-            &metrics_tx,
+            &updates,
             cancel.clone(),
         )
         .await;
         match outcome {
             AttemptOutcome::Completed => {
-                cancel.cancel();
                 return Ok(());
             }
             AttemptOutcome::Fatal(e) => {
                 tracing::error!(error = %e, "connect attempt hit a fatal error; not retrying");
-                cancel.cancel();
                 return Err(e);
             }
             AttemptOutcome::Transient(e) => {
                 if cancel.is_cancelled() {
                     tracing::info!("retry skipped — user cancelled");
-                    return Err(e);
+                    return Ok(());
                 }
+                updates.status.send_replace(ConnectionStatus::Connecting);
                 let Some(delay) = backoff.next() else {
                     tracing::warn!(
                         attempts = attempt_no,
                         error = %e,
                         "retry budget exhausted; giving up"
                     );
-                    cancel.cancel();
                     return Err(e);
                 };
                 tracing::warn!(
@@ -164,14 +160,10 @@ pub async fn run(
                     error = %e,
                     "transient connect failure; retrying"
                 );
-                // No status_tx.send here: attempt() emits Connecting
-                // at its own entry, so doing it here too would push a
-                // duplicate event before the sleep.
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
                     () = cancel.cancelled() => {
-                        tracing::info!("retry cancelled during backoff");
-                        return Err(e);
+                        return Ok(());
                     }
                 }
                 // Refresh the bearer before the next attempt — retrying
@@ -179,7 +171,8 @@ pub async fn run(
                 // burn the budget. Best-effort: refresh failures fall
                 // through to a retry with the prior token.
                 if let Some(refresh) = refresh.as_ref() {
-                    match refresh().await {
+                    match tokio::select! { result = refresh() => result, () = cancel.cancelled() => return Ok(()) }
+                    {
                         Ok(Some(t)) => {
                             info!(
                                 attempt = attempt_no + 1,
@@ -208,17 +201,21 @@ pub async fn run(
 /// retry would re-read disk + XML for no benefit). Returning
 /// [`AttemptOutcome`] rather than `Result<()>` lets us distinguish
 /// "config is wrong, stop retrying" from "network blip, try again."
-#[allow(clippy::too_many_lines)]
 async fn attempt(
     opts: &ConnectOptions,
     access_token: Option<&str>,
     refresh: Option<&BearerRefresh>,
-    status_tx: &watch::Sender<ConnectionStatus>,
-    pushed_tx: &watch::Sender<Option<PushOptions>>,
-    metrics_tx: &watch::Sender<ConnectionMetrics>,
+    updates: &ConnectionUpdates,
     cancel: CancellationToken,
 ) -> AttemptOutcome {
-    let _ = status_tx.send(ConnectionStatus::Connecting);
+    updates.status.send_replace(ConnectionStatus::Connecting);
+    updates.pushed.send_replace(None);
+    updates.metrics.send_modify(|metrics| {
+        metrics.bytes = None;
+        metrics.throughput = None;
+        metrics.dns_servers.clear();
+        metrics.dns_suffixes.clear();
+    });
     let profile = &opts.profile;
     let Some(server) = profile.primary_server() else {
         return AttemptOutcome::Fatal(Error::Other("no server in profile".into()));
@@ -230,104 +227,73 @@ async fn attempt(
         Err(e) => return AttemptOutcome::Fatal(e),
     };
 
-    // Pre-emptive AAD bearer refresh: openvpn's default `reneg-sec` is
-    // 3600s and Azure VPN Gateway doesn't push an `auth-token` (every
-    // PUSH_REPLY we've observed has `has_auth_token=false`). So
-    // openvpn would re-send the *cached* AAD bearer at the 1h reneg
-    // mark, but AAD access tokens have a 1h default lifetime — the
-    // bearer is expired the moment reneg fires. The gateway TCP-RSTs
-    // post-TLS, openvpn classifies as `connection-reset`, and we hit
-    // a ~60s RST loop until the watchdog kicks in.
-    //
-    // Fix: rewrite the auth-user-pass file with a freshly-refreshed
-    // bearer ~5 min before each expected reneg. With `auth-nocache`
-    // (already in our openvpn config), openvpn re-reads the file at
-    // every TLS handshake (see `src/openvpn/ssl.c::key_method_2_write`
-    // + `purge_user_pass`), so the next reneg picks up the fresh
-    // bearer without restart or management roundtrip. Atomicity is
-    // guaranteed by `rewrite_auth_file`'s tempfile+rename dance.
-    //
-    // The guard cancels the child token on scope exit so the task
-    // dies whether attempt() returns early (transient error, fatal
-    // error, watchdog) or normally (Completed).
-    let refresh_cancel = cancel.child_token();
-    let _refresh_guard = refresh_cancel.clone().drop_guard();
-    if let (Some(af), Some(r)) = (auth_file.as_ref(), refresh) {
-        if matches!(profile.clientauth.auth_type, azvpn_profile::AuthType::Aad) {
-            let path = af.to_path_buf();
-            let refresh = r.clone();
-            let task_cancel = refresh_cancel.clone();
-            tokio::spawn(async move {
-                periodic_bearer_refresh(path, refresh, task_cancel).await;
-            });
-        }
-    }
-
-    let mut builder = ConfigBuilder::new(profile, opts.mgmt_addr);
-    if let Some(ref af) = auth_file {
-        builder = builder.auth_user_pass_file(af);
-    }
-    if opts.verbose {
-        builder = builder.verb(5);
-    }
-    let ovpn_config_content = builder.build();
-
-    let mut config_file = match tempfile::Builder::new().suffix(".ovpn").tempfile() {
-        Ok(f) => f,
-        Err(e) => return AttemptOutcome::Transient(Error::Io(e)),
-    };
-    if let Err(e) = config_file.write_all(ovpn_config_content.as_bytes()) {
-        return AttemptOutcome::Transient(Error::Io(e));
-    }
-    info!(path = %config_file.path().display(), "wrote openvpn config");
-
-    let ovpn_config = OpenVpnConfig {
-        openvpn_binary: opts.openvpn_binary.clone(),
-        management_addr: opts.mgmt_addr,
-    };
-
-    let mut process = match OpenVpnProcess::start(&ovpn_config, config_file.path()) {
-        Ok(p) => p,
-        // Spawn failure is typically transient on macOS (launchd race)
-        // or Linux (missing capability briefly). A persistent failure
-        // burns the retry budget and then surfaces as Err to the caller.
-        Err(e) => return AttemptOutcome::Transient(e.into()),
-    };
-    let mut mgmt = match process.connect_management().await {
-        Ok(m) => m,
-        Err(e) => return AttemptOutcome::Transient(e.into()),
-    };
-    info!("connected to management interface");
-
-    let mut session = match RunningSession::new(
-        opts.mgmt_addr,
-        opts.profile_label.clone(),
-        server.fqdn.clone(),
-    ) {
-        Ok(s) => s,
+    let (mut process, endpoint) = match OpenVpnProcess::start(
+        &opts.openvpn_binary,
+        profile,
+        auth_file.as_deref(),
+        opts.verbose,
+    )
+    .await
+    {
+        Ok(started) => started,
         Err(e) => return AttemptOutcome::Fatal(e.into()),
     };
 
-    if let Err(e) = mgmt.send("state on").await {
-        return AttemptOutcome::Transient(e.into());
+    // Every path after spawn drops the management stream, then reaps the child.
+    let attached = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        result = process.attach(endpoint) => Some(result),
+    };
+    let outcome = match attached {
+        None => AttemptOutcome::Completed,
+        Some(Err(e)) => AttemptOutcome::Fatal(e.into()),
+        Some(Ok(mgmt)) => {
+            drive_tunnel(
+                mgmt,
+                profile,
+                auth_file.as_deref(),
+                refresh,
+                updates,
+                &cancel,
+            )
+            .await
+        }
+    };
+    match process.shutdown().await {
+        Ok(status) => {
+            info!(%status, "openvpn reaped");
+            outcome
+        }
+        Err(e) => AttemptOutcome::Fatal(e.into()),
     }
-    if let Err(e) = mgmt.send("log on").await {
-        return AttemptOutcome::Transient(e.into());
-    }
-    // `bytecount N` makes openvpn emit `>BYTECOUNT:rx,tx` every N
-    // seconds. 1s is dense enough for a snappy live status read without
-    // saturating the mgmt-socket reader (the watch channel coalesces).
-    if let Err(e) = mgmt.send("bytecount 1").await {
-        // Non-fatal — older openvpn builds without bytecount support
-        // would reject this. We lose the counter, the rest of the
-        // tunnel works.
-        tracing::warn!(error = %e, "failed to enable bytecount reporting");
-    }
-    if let Err(e) = mgmt.release_startup_hold().await {
-        return AttemptOutcome::Transient(e.into());
-    }
+}
 
-    let mut push_opts = PushOptions::default();
+async fn drive_tunnel(
+    mut mgmt: ManagementClient,
+    profile: &VpnProfile,
+    auth_file: Option<&std::path::Path>,
+    refresh: Option<&BearerRefresh>,
+    updates: &ConnectionUpdates,
+    cancel: &CancellationToken,
+) -> AttemptOutcome {
+    tokio::select! {
+        () = cancel.cancelled() => return AttemptOutcome::Completed,
+        result = mgmt.subscribe_and_release() => {
+            if let Err(e) = result { return AttemptOutcome::Transient(e.into()); }
+        }
+    }
+    // Keep the refresh future scoped to this attempt and its credentials file.
+    let refresh_task = async {
+        if let (Some(path), Some(r)) = (auth_file, refresh) {
+            periodic_bearer_refresh(path, r).await;
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(refresh_task);
+
+    let mut push_opts = None;
+    let mut connected_state = None;
     let mut dns_manager = dns::new_manager();
     let mut route_manager = match RouteManager::new() {
         Ok(r) => r,
@@ -345,19 +311,13 @@ async fn attempt(
     // tun is live by the time the event fires.
     let mut have_connected = false;
     let mut reneg_creds = RenegCreds::for_profile(profile);
-    // Set inside the event loop to record why we broke out. None means
-    // "openvpn exited on its own" — exit code decides post-loop.
-    let mut outcome: Option<AttemptOutcome> = None;
-    // Previous BYTECOUNT sample — held locally because the wire-shape
-    // `ConnectionMetrics` only carries cumulative + computed-rate
-    // fields, not the per-sample `Instant` we need to derive that
-    // rate. Updated on every `Event::ByteCount`.
-    let mut prev_byte_sample: Option<ByteSample> = None;
+    // Traffic samples are scoped to this child and its monotonic clock.
+    let mut traffic = Traffic::default();
     // Surface the most recent fatal/transient failure on the status
     // RPC. CONNECTED clears it; break-out arms below set it before
     // they break.
     let record_error = |msg: &str| {
-        metrics_tx.send_if_modified(|m| {
+        updates.metrics.send_if_modified(|m| {
             if m.last_error.as_deref() == Some(msg) {
                 return false;
             }
@@ -381,11 +341,6 @@ async fn attempt(
             None
         }
     };
-    // Timestamp of the most recent BYTECOUNT sample whose `rx` strictly
-    // exceeded the previous sample. Paired with `prev_byte_sample` to
-    // gate netmon-driven SIGUSR1s: if data is flowing, a spurious
-    // wake/wifi-flap signal shouldn't tear down a working tunnel.
-    let mut last_rx_advance: Option<std::time::Instant> = None;
     // Liveness watchdog — see [`watchdog`] module docs. `interval_at`
     // delays the first tick by one period so the verdict isn't always
     // `Ok` on a zero-elapsed clock; `Skip` so a slow DNS/route apply
@@ -395,16 +350,15 @@ async fn attempt(
         tokio::time::interval_at(tokio::time::Instant::now() + watchdog::TICK, watchdog::TICK);
     watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    loop {
+    let outcome = loop {
         tokio::select! {
             biased;
 
             () = cancel.cancelled() => {
                 info!("shutdown requested");
-                let _ = mgmt.send("signal SIGTERM").await;
-                outcome = Some(AttemptOutcome::Completed);
-                break;
+                break AttemptOutcome::Completed;
             }
+            () = &mut refresh_task => unreachable!("periodic refresh never completes"),
 
             // Netmon signal — wifi → ethernet hand-off, sleep/wake.
             // SIGUSR1 is openvpn's soft-restart signal: keeps the tunnel
@@ -425,11 +379,11 @@ async fn attempt(
                 // tunnel IP and break every long-lived TCP session.
                 // If the link looks alive, log and skip.
                 let healthy = {
-                    let status = status_tx.borrow();
+                    let status = updates.status.borrow();
                     link_appears_healthy(
                         &status,
-                        prev_byte_sample.as_ref(),
-                        last_rx_advance,
+                        traffic.previous.as_ref(),
+                        traffic.last_rx_advance,
                     )
                 };
                 if healthy {
@@ -453,13 +407,16 @@ async fn attempt(
                 // netmon-driven restart -- cheap and only on the
                 // recovery path (the healthy-gate has already cleared
                 // us as "link is broken, must restart").
-                if let (Some(r), Some(af)) = (refresh, auth_file.as_ref())
+                if let (Some(r), Some(af)) = (refresh, auth_file)
                     && matches!(profile.clientauth.auth_type, azvpn_profile::AuthType::Aad)
                 {
-                    refresh_bearer_into_file(af, r, "ahead of soft-restart").await;
+                    tokio::select! {
+                        () = cancel.cancelled() => break AttemptOutcome::Completed,
+                        () = refresh_bearer_into_file(af, r, "ahead of soft-restart") => {}
+                    }
                 }
                 if let Err(e) = mgmt.send("signal SIGUSR1").await {
-                    tracing::warn!(error = %e, "failed to soft-restart openvpn");
+                    break AttemptOutcome::Transient(e.into());
                 }
             }
 
@@ -469,12 +426,7 @@ async fn attempt(
                     let msg = verdict.describe();
                     tracing::warn!("{msg}");
                     record_error(&msg);
-                    // SIGTERM lets openvpn exit cleanly so the post-loop
-                    // `wait()` doesn't time out; the process wrapper
-                    // escalates on drop if it's ignored.
-                    let _ = mgmt.send("signal SIGTERM").await;
-                    outcome = Some(AttemptOutcome::Transient(Error::Other(msg)));
-                    break;
+                    break AttemptOutcome::Transient(Error::Other(msg));
                 }
             }
 
@@ -487,161 +439,45 @@ async fn attempt(
                         // Treat as transient so the retry loop gets a
                         // chance to reestablish.
                         record_error(&format!("management socket dropped: {e}"));
-                        outcome = Some(AttemptOutcome::Transient(e.into()));
-                        break;
+                        break AttemptOutcome::Transient(e.into());
                     }
                 };
+                let configure = matches!(&event, Event::PushReply(_) | Event::State { state: VpnState::Connected, .. });
                 match event {
-                    Event::State { ref state, local_ip } => {
-                        // openvpn re-emits the same state several times
-                        // during establishment (CONNECTING fires ~5×
-                        // before AUTH) and tight-loops through
-                        // TcpConnect/Wait/Resolve/Reconnecting when a
-                        // tunnel is thrashing. Compare first, allocate
-                        // only on actual change — avoids the
-                        // `state.clone()` (cheap for typed variants,
-                        // but `Unknown(String)` heap-allocs) on the
-                        // common dedup-hit path.
-                        //
-                        // Snapshot whether we were Connected *before*
-                        // applying this transition. Used below to
-                        // gate the reconnect counter: one bump per
-                        // Connected→Reconnecting edge, not per
-                        // back-edge from the Auth/Resolve/Wait churn
-                        // that fires hundreds of times per second when
-                        // the network underneath disappears. Borrow
-                        // released before `send_if_modified` to avoid
-                        // re-entering the watch-channel mutex.
-                        let was_connected_before = matches!(
-                            *status_tx.borrow(),
-                            ConnectionStatus::OpenVpn {
-                                state: VpnState::Connected,
-                                ..
+                    Event::State { state, local_ip } => {
+                        if state == VpnState::Connected {
+                            if let (Some(watcher), Some(ip)) = (netmon.as_mut(), local_ip) {
+                                watcher.set_self_ips([ip]);
                             }
-                        );
-                        let changed = status_tx.send_if_modified(|cur| {
-                            if let ConnectionStatus::OpenVpn { state: s, local_ip: lip } = cur
-                                && s == state
-                                && *lip == local_ip
-                            {
-                                return false;
+                            connected_state = Some(ConnectionStatus::Ready { local_ip });
+                            updates.status.send_replace(ConnectionStatus::Configuring);
+                            // The kernel may have reassigned old routes when the tun reopened.
+                            if let Err(e) = route_manager.clear().await {
+                                break AttemptOutcome::Fatal(e.into());
                             }
-                            *cur = ConnectionStatus::OpenVpn {
-                                state: state.clone(),
-                                local_ip,
-                            };
-                            true
-                        });
-                        if changed {
-                            // info for operationally-significant
-                            // transitions, debug for the rest — see
-                            // `VpnState::is_operationally_significant`.
-                            // Flat match because `tracing::event!`
-                            // needs a const Level; can't dispatch
-                            // through a runtime variable.
-                            match (state.is_operationally_significant(), local_ip) {
-                                (true, Some(ip)) => info!(?state, %ip, "vpn state"),
-                                (true, None) => info!(?state, "vpn state"),
-                                (false, Some(ip)) => debug!(?state, %ip, "vpn state"),
-                                (false, None) => debug!(?state, "vpn state"),
-                            }
-                            watchdog.on_state_change(state, tokio::time::Instant::now());
-                            // Bump once per Connected→Reconnecting
-                            // edge. Previous "gate on `changed`" alone
-                            // still inflated on Auth↔Reconnecting
-                            // oscillation: when the network underneath
-                            // is gone, openvpn cycles
-                            // Reconnecting→Resolve→TcpConnect→fail→
-                            // Reconnecting at ~100 Hz, and each
-                            // back-edge into Reconnecting is a genuine
-                            // state transition that satisfied
-                            // `changed`. Counter hit 50k in 8 min in
-                            // one wedged-network session. Operators
-                            // want "times the tunnel needed to come
-                            // back" — i.e. how many user-visible
-                            // outages — not openvpn's state-machine
-                            // churn rate.
-                            if is_real_reconnect_edge(was_connected_before, state) {
-                                let now = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_or(0, |d| d.as_secs());
-                                metrics_tx.send_if_modified(|m| {
-                                    m.reconnects = m.reconnects.saturating_add(1);
-                                    m.last_reconnect_at = Some(now);
-                                    true
-                                });
-                            }
-                        }
-                        if *state == VpnState::Connected {
-                            if !have_connected {
-                                info!(server = %server.fqdn, "connected");
-                                have_connected = true;
-                            }
-                            // A fresh CONNECTED clears any stale
-                            // last_error from a prior reconnect cycle
-                            // — the tunnel recovered, the report
-                            // shouldn't claim otherwise.
-                            metrics_tx.send_if_modified(|m| {
-                                if m.last_error.is_none() {
-                                    return false;
+                        } else {
+                            connected_state = None;
+                            let was_ready = matches!(*updates.status.borrow(), ConnectionStatus::Ready { .. });
+                            let next = ConnectionStatus::OpenVpn { state: state.clone(), local_ip };
+                            if updates.status.send_if_modified(|current| replace_state(current, next)) {
+                                watchdog.on_state_change(&state, tokio::time::Instant::now());
+                                if is_real_reconnect_edge(was_ready, &state) {
+                                    updates.metrics.send_modify(|m| {
+                                        m.reconnects = m.reconnects.saturating_add(1);
+                                        m.last_reconnect_at = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs());
+                                    });
                                 }
-                                m.last_error = None;
-                                true
-                            });
-                            // Register the tun-local IP with the watcher
-                            // so the upcoming Up event for our own
-                            // interface doesn't tip us into an instant
-                            // SIGUSR1 (which would then re-resolve the
-                            // gateway hostname through the now-VPN DNS
-                            // and spin forever). Refreshed on every
-                            // CONNECTED because the assigned IP can move
-                            // across soft restarts.
-                            if let (Some(w), Some(ip)) =
-                                (netmon.as_mut(), local_ip)
-                            {
-                                w.set_self_ips([ip]);
                             }
-                            // Clear-then-apply on every CONNECTED. openvpn's
-                            // options-import / SIGUSR1 reconnect tears down
-                            // the old tun under us; macOS doesn't always
-                            // delete the routes pointing at the dead
-                            // interface — sometimes it silently re-resolves
-                            // them onto whatever interface holds the default
-                            // route (en0), leaving zombie entries that look
-                            // valid but black-hole every packet. Just
-                            // clearing our cache isn't enough because the
-                            // next add hits `EEXIST` against the stale
-                            // kernel entry and our handler treats that as
-                            // success. clear() deletes by destination,
-                            // which evicts the stale route regardless of
-                            // which interface it's currently bound to; the
-                            // subsequent apply re-adds onto the live tun.
-                            route_manager.clear().await;
-                            apply::tunnel_state(
-                                dns_manager.as_mut(),
-                                &mut route_manager,
-                                &mut session,
-                                profile,
-                                &push_opts,
-                                metrics_tx,
-                            )
-                            .await;
-                        }
-                        if *state == VpnState::Exiting {
-                            info!("openvpn exiting");
-                            // Don't override an outcome already set by
-                            // a preceding event (FATAL, verification
-                            // failure, etc.) — let those classifications
-                            // win. EXITING with no prior outcome means
-                            // a normal shutdown, classified after wait().
-                            break;
+                            if state == VpnState::Exiting {
+                                break AttemptOutcome::Transient(Error::Other("openvpn exited".into()));
+                            }
                         }
                     }
                     Event::Hold => {
                         if let Err(e) = mgmt.hold_release().await {
                             record_error(&format!("hold-release failed: {e}"));
-                            outcome = Some(AttemptOutcome::Transient(e.into()));
-                            break;
+                            break AttemptOutcome::Transient(e.into());
                         }
                     }
                     Event::PasswordPrompt { realm: Realm::Other(name) } => {
@@ -658,10 +494,9 @@ async fn attempt(
                             continue;
                         };
                         if let Err(e) = mgmt.send_auth(user, token).await {
-                            tracing::error!(error = %e, "failed to send re-auth response");
-                        } else {
-                            info!("responded to re-auth prompt with cached auth-token");
+                            break AttemptOutcome::Transient(e.into());
                         }
+                        info!("responded to re-auth prompt with cached auth-token");
                     }
                     Event::AuthTokenIssued { token } => {
                         info!("gateway issued auth-token via management notification");
@@ -671,19 +506,15 @@ async fn attempt(
                         tracing::error!(%realm, "gateway rejected credentials — terminal");
                         let msg =
                             format!("credentials rejected by gateway (realm {realm})");
-                        let _ = status_tx.send(ConnectionStatus::Failed(msg.clone()));
                         record_error(&msg);
-                        let _ = mgmt.send("signal SIGTERM").await;
                         // Rejection won't fix by retrying with the same
                         // token — caller has to acquire a fresh AAD AT
                         // and re-issue connect().
-                        outcome = Some(AttemptOutcome::Fatal(Error::Other(msg)));
-                        break;
+                        break AttemptOutcome::Fatal(Error::Other(msg));
                     }
                     Event::Fatal(msg) => {
                         tracing::error!("openvpn fatal: {msg}");
                         let status_msg = format!("openvpn fatal: {msg}");
-                        let _ = status_tx.send(ConnectionStatus::Failed(status_msg.clone()));
                         record_error(&status_msg);
                         // openvpn will exit on its own after emitting >FATAL:,
                         // so we don't need to signal it — just stop pumping
@@ -695,8 +526,7 @@ async fn attempt(
                         // retry loop gets a chance — at worst we burn
                         // the budget on a non-fixable issue and surface
                         // the final error to the caller.
-                        outcome = Some(AttemptOutcome::Transient(Error::Other(status_msg)));
-                        break;
+                        break AttemptOutcome::Transient(Error::Other(status_msg));
                     }
                     Event::PushReply(opts) => {
                         let opts = *opts;
@@ -710,16 +540,12 @@ async fn attempt(
                         if let Err(e) = validation::push_reply_acceptable(&opts) {
                             tracing::error!(error = %e, "refusing push reply on crypto policy");
                             let msg = e.to_string();
-                            let _ = status_tx.send(ConnectionStatus::Failed(msg.clone()));
                             record_error(&msg);
-                            let _ = mgmt.send("signal SIGTERM").await;
                             // Gateway-side misconfiguration — retrying
                             // gets the same cipher / compression, no point.
-                            outcome = Some(AttemptOutcome::Fatal(e));
-                            break;
+                            break AttemptOutcome::Fatal(e);
                         }
                         reneg_creds.absorb_push(&opts);
-                        push_opts = opts.clone();
                         // Register the tun-local IP with netmon now so
                         // the imminent IfEvent::Up for our own tun is
                         // filtered. PushReply fires before kernel
@@ -730,192 +556,118 @@ async fn attempt(
                         if let (Some(w), Some(ifc)) = (netmon.as_mut(), opts.ifconfig.as_ref()) {
                             w.set_self_ips([ifc.local]);
                         }
-                        session.record_pushed(opts.clone());
-                        let _ = pushed_tx.send(Some(opts));
-                        if have_connected {
-                            // Reneg path — gateway has re-pushed config
-                            // for an already-up tunnel. Re-diff and
-                            // apply so the kernel state tracks the
-                            // gateway's authoritative view.
-                            apply::tunnel_state(
-                                dns_manager.as_mut(),
-                                &mut route_manager,
-                                &mut session,
-                                profile,
-                                &push_opts,
-                                metrics_tx,
-                            )
-                            .await;
-                        }
+                        updates.pushed.send_replace(Some(opts.clone()));
+                        push_opts = Some(opts);
                     }
                     Event::Info(msg) => {
                         info!(target: "openvpn", "{msg}");
                     }
-                    Event::Log { level, message } => {
-                        // Dispatch at the tracing level openvpn marked the
-                        // line with, so warnings and fatals don't drown
-                        // alongside chatty INFO/DEBUG state-machine noise.
-                        match level {
-                            LogLevel::Fatal | LogLevel::Error => {
-                                tracing::error!(target: "openvpn", "{message}");
-                            }
-                            LogLevel::Warn => {
-                                tracing::warn!(target: "openvpn", "{message}");
-                            }
-                            LogLevel::Notice | LogLevel::Info | LogLevel::Unknown => {
-                                info!(target: "openvpn", "{message}");
-                            }
-                            LogLevel::Debug => {
-                                tracing::debug!(target: "openvpn", "{message}");
-                            }
-                            LogLevel::Verbose => {
-                                tracing::trace!(target: "openvpn", "{message}");
-                            }
-                        }
-                    }
+                    Event::Log {level, message} => log_openvpn(level, &message),
                     Event::ByteCount { rx, tx } => {
-                        tracing::debug!(rx, tx, "byte count");
-                        let now_sample = ByteSample {
-                            rx,
-                            tx,
-                            at: std::time::Instant::now(),
-                        };
-                        let new_throughput = prev_byte_sample
-                            .and_then(|prev| throughput_between(prev, now_sample));
-                        // Healthy-link gate consults this — only an
-                        // actual rx delta proves the kernel is still
-                        // ferrying bytes through the tun. An idle
-                        // tunnel reports the same totals every 5 s and
-                        // would falsely look "alive" without this guard.
-                        if let Some(prev) = prev_byte_sample
-                            && rx > prev.rx
-                        {
-                            last_rx_advance = Some(now_sample.at);
-                        }
-                        prev_byte_sample = Some(now_sample);
-                        let next_bytes = azvpn_ipc::ByteCount {
-                            rx_bytes: rx,
-                            tx_bytes: tx,
-                        };
-                        // Coalesce via send_if_modified so a static
-                        // (idle) tunnel with unchanged counters doesn't
-                        // wake every status subscriber once per second.
-                        metrics_tx.send_if_modified(|m| {
-                            let bytes_same = m.bytes == Some(next_bytes);
-                            let throughput_same = m.throughput == new_throughput;
-                            if bytes_same && throughput_same {
-                                return false;
-                            }
-                            m.bytes = Some(next_bytes);
-                            m.throughput = new_throughput;
-                            true
-                        });
+                        traffic.record(rx, tx, &updates.metrics);
                     }
+                }
+                if configure && let (Some(state), Some(options)) = (&connected_state, &push_opts) {
+                    updates.status.send_replace(ConnectionStatus::Configuring);
+                    if let Err(e) = apply::tunnel_state(dns_manager.as_mut(), &mut route_manager, profile, options, &updates.metrics).await {
+                        record_error(&e.to_string());
+                        break AttemptOutcome::Fatal(e);
+                    }
+                    have_connected = true;
+                    watchdog.on_state_change(&VpnState::Connected, tokio::time::Instant::now());
+                    updates.metrics.send_modify(|m| m.last_error = None);
+                    updates.status.send_if_modified(|current| replace_state(current, state.clone()));
                 }
             }
         }
-    }
-
-    route_manager.clear().await;
-    drop(route_manager);
-
-    dns_manager.clear().await;
-    drop(dns_manager);
-
-    // Clean exit — drop the cleanup manifest so the next daemon start
-    // doesn't see our state as orphaned and re-issue route deletes
-    // we've already done. Best-effort; a stale manifest on disk would
-    // just trigger no-op deletes on next startup.
-    let manifest_path = crate::cleanup::default_path();
-    if let Err(e) = crate::cleanup::Manifest::remove(&manifest_path) {
-        tracing::warn!(
-            path = %manifest_path.display(),
-            error = %e,
-            "cleanup manifest remove on clean exit failed"
-        );
-    }
-
-    let code = match process.wait().await {
-        Ok(c) => c,
-        Err(e) => return AttemptOutcome::Transient(e.into()),
     };
-    info!(?code, "openvpn process exited");
-    let _ = status_tx.send(ConnectionStatus::Exited { code });
 
-    // Event-loop outcome wins. Fall back to the exit code only when
-    // we left via STATE:Exiting with no classification:
-    //
-    // - exit code 0 / killed-by-signal → Completed (we asked for it)
-    // - exit code != 0 with no signal → Transient (openvpn gave up
-    //   trying to reach the gateway and exited unhappy)
-    outcome.unwrap_or_else(|| match code {
-        Some(0) | None => AttemptOutcome::Completed,
-        Some(_) => {
-            AttemptOutcome::Transient(Error::Other(format!("openvpn exited with code {code:?}")))
-        }
-    })
+    updates.status.send_replace(ConnectionStatus::Stopping);
+    let routes = route_manager.clear().await;
+    let dns = dns_manager.clear().await;
+    if let Err(e) = routes {
+        apply::record_cleanup_manifest(&route_manager);
+        return AttemptOutcome::Fatal(e.into());
+    }
+    if let Err(e) = crate::cleanup::Manifest::remove(&crate::cleanup::default_path()) {
+        tracing::warn!(error = %e, "failed to remove cleanup manifest");
+    }
+    if let Err(e) = dns {
+        return AttemptOutcome::Fatal(e.into());
+    }
+    outcome
 }
 
-/// A netmon signal arrived; should we soft-restart, or is the link
-/// already passing traffic? We restart only when there's evidence the
-/// network actually moved out from under us:
-///
-/// - **state == Connected**: pre-Connected, openvpn is still
-///   handshaking; SIGUSR1 there races the auth phase and only ever
-///   makes things worse. Defer to the existing keepalive/reconnect
-///   logic.
-/// - **fresh BYTECOUNT**: openvpn emits bytecount every 5 s. If the
-///   last one is older than 10 s, the management socket itself may be
-///   stuck — let the watchdog handle it.
-/// - **recent rx advance**: the rx counter strictly grew within the
-///   last 60 s. An idle tunnel reports the same totals every emit, so
-///   "rx advanced" is the proof of life that distinguishes "user just
-///   isn't using the tunnel" from "tunnel is wedged but still
-///   producing bytecount events." 60 s comfortably exceeds typical
-///   interactive idle gaps without papering over a real outage.
-///
-/// All three must be true; any unknown defaults to "not healthy" so
-/// the safe behavior on a confused-state daemon is "do soft-restart"
-/// (matches pre-gate behavior).
-/// Refresh interval for the AAD bearer in the auth-user-pass file.
-/// Microsoft AAD access tokens default to a 1-hour lifetime and
-/// openvpn's default `reneg-sec` is 3600s; we refresh at 55 min to
-/// land a fresh token in the file with ~5 min of headroom before
-/// reneg fires. Profiles with custom tenant token-lifetime policies
-/// could theoretically need a shorter interval, but in practice every
-/// Azure tenant we've seen uses the default.
+#[derive(Default)]
+struct Traffic {
+    previous: Option<ByteSample>,
+    last_rx_advance: Option<std::time::Instant>,
+}
+
+impl Traffic {
+    fn record(&mut self, rx: u64, tx: u64, metrics: &watch::Sender<ConnectionMetrics>) {
+        let sample = ByteSample {
+            rx,
+            tx,
+            at: std::time::Instant::now(),
+        };
+        if self.previous.is_some_and(|prev| rx > prev.rx) {
+            self.last_rx_advance = Some(sample.at);
+        }
+        let rate = self
+            .previous
+            .and_then(|prev| throughput_between(prev, sample));
+        self.previous = Some(sample);
+        let bytes = Some(azvpn_ipc::ByteCount {
+            rx_bytes: rx,
+            tx_bytes: tx,
+        });
+        metrics.send_if_modified(|m| {
+            if m.bytes == bytes && m.throughput == rate {
+                return false;
+            }
+            m.bytes = bytes;
+            m.throughput = rate;
+            true
+        });
+    }
+}
+
+fn log_openvpn(level: LogLevel, message: &str) {
+    match level {
+        LogLevel::Fatal | LogLevel::Error => {
+            tracing::error!(target: "openvpn", "{message}");
+        }
+        LogLevel::Warn => {
+            tracing::warn!(target: "openvpn", "{message}");
+        }
+        LogLevel::Notice | LogLevel::Info | LogLevel::Unknown => {
+            info!(target: "openvpn", "{message}");
+        }
+        LogLevel::Debug => {
+            tracing::debug!(target: "openvpn", "{message}");
+        }
+        LogLevel::Verbose => {
+            tracing::trace!(target: "openvpn", "{message}");
+        }
+    }
+}
+
+fn replace_state(current: &mut ConnectionStatus, next: ConnectionStatus) -> bool {
+    if *current == next {
+        return false;
+    }
+    *current = next;
+    true
+}
+
+/// Refresh the bearer before OpenVPN's default hourly renegotiation.
 const BEARER_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_mins(55);
 
-/// Loop: sleep, refresh, rewrite, repeat — until the cancel token
-/// fires. Errors are logged and the loop continues; the next reneg
-/// would surface any persistent failure via the existing
-/// watchdog/RST-loop recovery path.
-async fn periodic_bearer_refresh(
-    auth_file_path: std::path::PathBuf,
-    refresh: BearerRefresh,
-    cancel: CancellationToken,
-) {
-    info!(
-        interval_secs = BEARER_REFRESH_INTERVAL.as_secs(),
-        path = %auth_file_path.display(),
-        "periodic AAD bearer-refresh task started",
-    );
+async fn periodic_bearer_refresh(path: &std::path::Path, refresh: &BearerRefresh) {
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(BEARER_REFRESH_INTERVAL) => {
-                info!("periodic AAD bearer-refresh tick fired");
-            }
-            () = cancel.cancelled() => {
-                info!("periodic AAD bearer-refresh task cancelled");
-                return;
-            }
-        }
-        refresh_bearer_into_file(
-            &auth_file_path,
-            &refresh,
-            "ahead of next openvpn renegotiation",
-        )
-        .await;
+        tokio::time::sleep(BEARER_REFRESH_INTERVAL).await;
+        refresh_bearer_into_file(path, refresh, "ahead of next openvpn renegotiation").await;
     }
 }
 
@@ -967,13 +719,7 @@ fn link_appears_healthy(
     prev_byte_sample: Option<&ByteSample>,
     last_rx_advance: Option<std::time::Instant>,
 ) -> bool {
-    let connected = matches!(
-        status,
-        ConnectionStatus::OpenVpn {
-            state: VpnState::Connected,
-            ..
-        }
-    );
+    let connected = matches!(status, ConnectionStatus::Ready { .. });
     let bytecount_fresh =
         prev_byte_sample.is_some_and(|s| s.at.elapsed() < std::time::Duration::from_secs(10));
     let rx_progressing =
@@ -1048,6 +794,9 @@ mod tests {
     }
 
     fn open_vpn_status(state: VpnState) -> ConnectionStatus {
+        if state == VpnState::Connected {
+            return ConnectionStatus::Ready { local_ip: None };
+        }
         ConnectionStatus::OpenVpn {
             state,
             local_ip: Some("10.0.0.1".parse::<IpAddr>().unwrap()),

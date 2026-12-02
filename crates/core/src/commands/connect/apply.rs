@@ -14,32 +14,26 @@ use crate::cleanup;
 use crate::dns::{DnsApplyCtx, DnsManager};
 use crate::metrics::ConnectionMetrics;
 use crate::route::{self, RouteManager};
-use crate::session::RunningSession;
 
-/// One-shot entry point: bring DNS + routes into sync with `push_opts`.
-/// Errors during route install are logged but don't fail the whole
-/// apply — DNS may have already succeeded, and a partial state is
-/// recoverable on the next push-reply.
+/// Apply the complete host configuration before publishing tunnel readiness.
 pub(super) async fn tunnel_state(
     dns_manager: &mut dyn DnsManager,
     route_manager: &mut RouteManager,
-    session: &mut RunningSession,
     profile: &VpnProfile,
     push_opts: &PushOptions,
     metrics_tx: &watch::Sender<ConnectionMetrics>,
-) {
-    apply_dns(dns_manager, session, profile, push_opts, metrics_tx).await;
-    if let Err(e) = apply_routes(route_manager, push_opts).await {
-        tracing::error!(error = %e, "route apply failed");
-    }
+) -> Result<()> {
+    apply_dns(dns_manager, profile, push_opts, metrics_tx).await?;
+    let result = apply_routes(route_manager, push_opts).await;
     record_cleanup_manifest(route_manager);
+    result
 }
 
 /// Persist the current install set so a crashed-then-restarted daemon
 /// can find and tear it down. Failure is non-fatal — the worst case is
 /// orphan routes on the next startup, which the new tunnel's apply
 /// path already handles defensively. Logging warns on the way out.
-fn record_cleanup_manifest(route_manager: &RouteManager) {
+pub(super) fn record_cleanup_manifest(route_manager: &RouteManager) {
     let manifest = cleanup::Manifest {
         routes: route_manager
             .installed_routes()
@@ -58,7 +52,12 @@ fn record_cleanup_manifest(route_manager: &RouteManager) {
 
 async fn apply_routes(manager: &mut RouteManager, push_opts: &PushOptions) -> Result<()> {
     let Some(gateway) = push_opts.route_gateway else {
-        tracing::warn!("no route-gateway in push reply — skipping route install");
+        if !push_opts.routes.is_empty() || push_opts.redirect_gateway.is_some() {
+            return Err(crate::Error::Other(
+                "gateway pushed routes without a route gateway".into(),
+            ));
+        }
+        manager.clear().await?;
         return Ok(());
     };
     let has_v6_ifconfig = push_opts.ifconfig_ipv6.is_some();
@@ -142,19 +141,25 @@ fn route_for_apply(r: &PushedRoute, has_v6_ifconfig: bool) -> Option<IpNet> {
 /// this is safe to call on every push-reply.
 async fn apply_dns(
     manager: &mut dyn DnsManager,
-    session: &mut RunningSession,
     profile: &VpnProfile,
     push_opts: &PushOptions,
     metrics_tx: &watch::Sender<ConnectionMetrics>,
-) {
+) -> Result<()> {
     let (suffixes, dns_servers) = collect_dns_inputs(profile, push_opts);
     if suffixes.is_empty() {
-        info!("no DNS suffixes in profile or push-reply, skipping resolver setup");
-        return;
+        if !metrics_tx.borrow().dns_suffixes.is_empty() {
+            manager.clear().await?;
+            metrics_tx.send_modify(|m| {
+                m.dns_suffixes.clear();
+                m.dns_servers.clear();
+            });
+        }
+        return Ok(());
     }
     if dns_servers.is_empty() {
-        tracing::warn!("DNS suffixes configured but no DNS servers available");
-        return;
+        return Err(crate::Error::Other(
+            "DNS suffixes configured without DNS servers".into(),
+        ));
     }
 
     let ctx = DnsApplyCtx {
@@ -162,29 +167,17 @@ async fn apply_dns(
     };
 
     info!(?suffixes, ?dns_servers, "applying DNS resolvers");
-    match manager.apply(&suffixes, &dns_servers, &ctx).await {
-        Ok(()) => {
-            session.record_dns(&suffixes, &dns_servers);
-            // Surface the actually-applied set on the metrics watch
-            // so the daemon's status RPC reports what's installed,
-            // not the raw push reply. The merged set (profile +
-            // push.domain) is what `SCDynamicStore` /
-            // `systemd-resolved` actually holds; reading from the
-            // push reply silently drops profile-only suffixes and
-            // shows nothing when Azure didn't push dns_servers and
-            // we fell back to `profile.dns_servers`.
-            let suffix_strings: Vec<String> = suffixes.iter().map(|s| (*s).to_string()).collect();
-            metrics_tx.send_if_modified(|m| {
-                if m.dns_suffixes == suffix_strings && m.dns_servers == dns_servers {
-                    return false;
-                }
-                m.dns_suffixes = suffix_strings;
-                m.dns_servers = dns_servers;
-                true
-            });
+    manager.apply(&suffixes, &dns_servers, &ctx).await?;
+    let suffix_strings: Vec<String> = suffixes.iter().map(|s| (*s).to_string()).collect();
+    metrics_tx.send_if_modified(|m| {
+        if m.dns_suffixes == suffix_strings && m.dns_servers == dns_servers {
+            return false;
         }
-        Err(e) => tracing::error!(error = %e, "failed to apply DNS resolvers"),
-    }
+        m.dns_suffixes = suffix_strings;
+        m.dns_servers = dns_servers;
+        true
+    });
+    Ok(())
 }
 
 /// Merge profile-time + push-time DNS inputs. Profile suffixes always

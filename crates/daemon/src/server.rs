@@ -2,7 +2,7 @@
 //! machine; the RPC handlers are thin views over [`DaemonState`].
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,7 +22,7 @@ use azvpn_profile::AuthType;
 use tarpc::context::Context;
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::error;
 
 use crate::routes;
 
@@ -31,7 +31,10 @@ use crate::routes;
 /// physical reality of one tunnel device per host.
 pub struct DaemonState {
     active: Mutex<Option<ActiveConnection>>,
+    user_intent_seen: CancellationToken,
+    shutting_down: CancellationToken,
     openvpn_binary: PathBuf,
+    target_path: PathBuf,
 }
 
 struct ActiveConnection {
@@ -41,7 +44,7 @@ struct ActiveConnection {
     metrics_rx: watch::Receiver<ConnectionMetrics>,
     server_fqdn: String,
     profile_label: String,
-    mgmt_addr: SocketAddr,
+    profile: Arc<VpnProfile>,
     started_at: u64,
 }
 
@@ -60,7 +63,10 @@ impl AzvpndServer {
         Self {
             state: Arc::new(DaemonState {
                 active: Mutex::new(None),
+                user_intent_seen: CancellationToken::new(),
+                shutting_down: CancellationToken::new(),
                 openvpn_binary,
+                target_path: target::default_path(),
             }),
             identity: None,
         }
@@ -96,170 +102,123 @@ impl AzvpndServer {
         })
     }
 
-    /// Spawn the openvpn-side connect machinery for the given profile
-    /// + token. Shared between the `up` RPC (user-driven) and the
-    /// startup-converge path (boot-driven). Returns once the tunnel
-    /// reaches a terminal state — `Connected` (Ok), `Failed` (Err),
-    /// or `Exited` (Err). The daemon's `active` slot is filled
-    /// during, and cleared when, the connect task exits.
-    pub async fn start_connection(
-        &self,
-        profile: VpnProfile,
-        profile_label: String,
-        access_token: Option<SecretString>,
-        verbose: bool,
-    ) -> Result<(), IpcError> {
+    fn save_target(&self, target: &Target) -> Result<(), IpcError> {
+        target
+            .save(&self.state.target_path)
+            .map_err(|e| IpcError::Io(format!("saving connection target: {e}")))
+    }
+
+    /// Admission and target persistence share the active-slot lock. No RPC
+    /// holds it while waiting for host configuration or teardown.
+    pub async fn start_connection(&self, req: UpRequest, origin: Origin) -> Result<(), IpcError> {
         let mut active = self.state.active.lock().await;
-        if let Some(existing) = active.as_ref() {
-            // Same profile already in the active slot — make `azvpn up`
-            // idempotent. Subscribe to the running connection's status
-            // channel and wait for it to reach a terminal state, then
-            // return the same Result the original `start_connection`
-            // would have returned. `wait_for` resolves immediately when
-            // the current value already satisfies `is_terminal`, so the
-            // already-Connected case is a no-op return.
-            //
-            // Without this, `azvpn up` against a live tunnel errors with
-            // `AlreadyConnected`, which is misleading: the user asked
-            // "are we up on this profile?" and the answer is yes.
-            if existing.profile_label == profile_label {
-                let mut wait_rx = existing.status_rx.clone();
-                drop(active);
-                let terminal = wait_rx
-                    .wait_for(is_terminal)
-                    .await
-                    .map_err(|_| {
-                        IpcError::Other("status channel closed before terminal state".into())
-                    })?
-                    .clone();
-                return finalize_terminal(terminal);
-            }
-            // Different profile is up. The user must `azvpn down` first
-            // (or pick the active profile) — we don't auto-swap because
-            // a route/DNS reconfiguration mid-flight has surprising
-            // failure modes. Keep the existing error; a richer message
-            // naming the live profile would need a wire-version bump.
+        if self.state.shutting_down.is_cancelled() {
+            return Err(IpcError::Other("daemon is shutting down".into()));
+        }
+        if matches!(origin, Origin::Boot) && self.state.user_intent_seen.is_cancelled() {
+            return Err(IpcError::Other("startup target superseded".into()));
+        }
+        if let Some(conn) = active.as_ref()
+            && (conn.cancel.is_cancelled()
+                || conn.profile_label != req.profile_label
+                || *conn.profile != req.profile)
+        {
             return Err(IpcError::AlreadyConnected);
         }
-
-        // Pre-pull server_fqdn so `status` can answer "what gateway?"
-        // immediately, before the connect task has spawned openvpn.
-        let server_fqdn = profile
+        let server_fqdn = req
+            .profile
             .primary_server()
             .ok_or_else(|| IpcError::Profile("no server in profile".into()))?
             .fqdn
             .clone();
 
-        // Refresh hook: built before moving `profile` into `opts` so
-        // the closure can capture the bits it needs (cache key + a
-        // profile clone for `silent_refresh`'s aad-config lookup).
-        // `None` for cert / username-pass profiles — those don't have
-        // bearers to refresh.
-        let refresh = build_bearer_refresh(&profile);
+        if matches!(origin, Origin::User) {
+            self.state.user_intent_seen.cancel();
+            if !req.ephemeral {
+                self.save_target(&target_from_up(&req))?;
+                stash_daemon_rt(&req);
+            }
+        }
+        if let Some(conn) = active.as_ref() {
+            let status = conn.status_rx.clone();
+            let cancel = conn.cancel.clone();
+            drop(active);
+            return wait_ready(status, &cancel).await;
+        }
 
-        // Static mgmt port — the daemon owns the only openvpn child.
-        let mgmt_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7505));
+        let refresh = build_bearer_refresh(&req.profile);
+        let profile = Arc::new(req.profile);
         let opts = ConnectOptions {
-            profile,
-            profile_label: profile_label.clone(),
+            profile: profile.clone(),
+            profile_label: req.profile_label.clone(),
             openvpn_binary: self.state.openvpn_binary.clone(),
-            mgmt_addr,
-            verbose,
+            verbose: req.verbose,
         };
 
         let cancel = CancellationToken::new();
-        let (status_tx, _) = watch::channel(ConnectionStatus::Idle);
-        let (pushed_tx, _) = watch::channel::<Option<PushOptions>>(None);
-        let (metrics_tx, _) = watch::channel::<ConnectionMetrics>(ConnectionMetrics::default());
-        let mut wait_rx = status_tx.subscribe();
-
-        let started_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-
+        let (status_tx, status) = watch::channel(ConnectionStatus::Idle);
+        let (pushed_tx, pushed_rx) = watch::channel(None);
+        let (metrics_tx, metrics_rx) = watch::channel(ConnectionMetrics::default());
         *active = Some(ActiveConnection {
             cancel: cancel.clone(),
-            status_rx: status_tx.subscribe(),
-            pushed_rx: pushed_tx.subscribe(),
-            metrics_rx: metrics_tx.subscribe(),
+            status_rx: status.clone(),
+            pushed_rx,
+            metrics_rx,
             server_fqdn,
-            profile_label,
-            mgmt_addr,
-            started_at,
+            profile,
+            profile_label: req.profile_label,
+            started_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
         });
-        drop(active);
 
-        // AT only lives long enough to land in the openvpn
-        // `auth-user-pass` tempfile (0600) and then drops.
-        let access_token_plain = access_token.map(|s| s.expose_secret().to_owned());
+        let worker = tokio::spawn(connect::run(
+            opts,
+            req.access_token,
+            refresh,
+            connect::ConnectionUpdates {
+                status: status_tx.clone(),
+                pushed: pushed_tx,
+                metrics: metrics_tx,
+            },
+            cancel.clone(),
+        ));
         let state = self.state.clone();
         tokio::spawn(async move {
-            info!("starting connect task");
-            let result = connect::run(
-                opts,
-                access_token_plain,
-                refresh,
-                status_tx,
-                pushed_tx,
-                metrics_tx,
-                cancel,
-            )
-            .await;
-            if let Err(e) = result {
-                error!(error = %e, "connect task ended in error");
-            } else {
-                info!("connect task ended cleanly");
-            }
-            state.active.lock().await.take();
+            let result = match worker.await {
+                Ok(result) => result.map_err(|e| IpcError::OpenVpn(e.to_string())),
+                Err(e) => Err(IpcError::Other(format!("connection task: {e}"))),
+            };
+            let terminal = match &result {
+                Ok(()) => ConnectionStatus::Stopped,
+                Err(e) => {
+                    error!(error = %e, "connection ended");
+                    ConnectionStatus::Failed(e.to_string())
+                }
+            };
+            let mut active = state.active.lock().await;
+            active.take();
+            status_tx.send_replace(terminal);
         });
-
-        let terminal = wait_rx
-            .wait_for(is_terminal)
-            .await
-            .map_err(|_| IpcError::Other("status channel closed before terminal state".into()))?
-            .clone();
-        finalize_terminal(terminal)
+        drop(active);
+        wait_ready(status, &cancel).await
     }
 
-    /// Tear down the active connection (if any) and wait for the
-    /// Whether a connection is currently up or being established. Used
-    /// by the macOS self-restart watcher to defer a binary-swap restart
-    /// until the user's tunnel is down — restarting under an active
-    /// tunnel drops the user's traffic for the ~3s it takes to respawn
-    /// and re-handshake. The [[project-just-works-bar]] line says don't
-    /// drop traffic for housekeeping the user didn't ask for.
-    ///
-    /// Gated to macOS because that's the only caller today — Linux and
-    /// Windows orchestrate restart from outside the daemon (apt postinst
-    /// `try-restart`; WiX `ServiceControl` inside the MSI transaction).
-    /// Building it on every platform would surface as a dead-code warning.
+    /// The macOS binary watcher defers daemon replacement until the slot is free.
     #[cfg(target_os = "macos")]
     pub async fn has_active_connection(&self) -> bool {
         self.state.active.lock().await.is_some()
     }
 
-    /// connect task to finish. Called from the daemon's signal-driven
-    /// shutdown path so SIGTERM produces a clean teardown — routes,
-    /// DNS key, openvpn child — instead of leaving kernel state for
-    /// the next boot to inherit.
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> Result<(), IpcError> {
         let active = self.state.active.lock().await;
-        if let Some(conn) = active.as_ref() {
-            info!("cancelling active connection for shutdown");
-            conn.cancel.cancel();
-        }
+        self.state.shutting_down.cancel();
+        let completion = active.as_ref().map(ActiveConnection::stop);
         drop(active);
-
-        // Wait until the connect task clears its slot. The task drops
-        // routes, DNS, openvpn child during this window; once it
-        // takes() the slot we know cleanup is done.
-        let poll = Duration::from_millis(100);
-        loop {
-            if self.state.active.lock().await.is_none() {
-                break;
-            }
-            tokio::time::sleep(poll).await;
+        if let Some(done) = completion {
+            wait_stopped(done).await?;
         }
+        Ok(())
     }
 }
 
@@ -274,49 +233,30 @@ impl AzvpnApi for AzvpndServer {
 
     async fn up(self, _: Context, req: UpRequest) -> Result<(), IpcError> {
         self.require_admin("up")?;
-        // Persist user intent before the connect task spawns —
-        // Tailscale's `WantRunning` shape. The target reflects what
-        // the user asked for, regardless of whether the connect
-        // ultimately succeeds; the retry / converge loop is
-        // responsible for getting from intent → reality. Skip on
-        // `ephemeral` so CI scripts can run one-shot connects
-        // without poisoning the persisted state.
-        if !req.ephemeral {
-            save_target_best_effort(&target_from_up(&req));
-            stash_daemon_rt(&req);
-        }
-
-        self.start_connection(
-            req.profile,
-            req.profile_label,
-            req.access_token.map(SecretString::from),
-            req.verbose,
-        )
-        .await
+        self.start_connection(req, Origin::User).await
     }
 
     async fn down(self, _: Context, req: DownRequest) -> Result<DisconnectOutcome, IpcError> {
         self.require_admin("down")?;
-        // Update target state first so a daemon-crash-mid-shutdown
-        // doesn't leave us re-converging to a tunnel the user just
-        // told us they don't want. The disconnect signal goes out
-        // after — even if the file write fails, we still tear down.
-        // Profile snapshot stays so `azvpn up` (no `--profile`) after
-        // a `down`/`up` cycle works.
-        if !req.ephemeral {
-            let mut target = Target::load(&target::default_path());
-            target.state = TargetState::Disconnected;
-            save_target_best_effort(&target);
-        }
-
         let active = self.state.active.lock().await;
-        match active.as_ref() {
-            None => Ok(DisconnectOutcome::NotConnected),
-            Some(conn) => {
-                conn.cancel.cancel();
-                Ok(DisconnectOutcome::SignalSent)
-            }
-        }
+        self.state.user_intent_seen.cancel();
+        let persisted = if req.ephemeral {
+            Ok(())
+        } else {
+            let mut target = Target::load(&self.state.target_path);
+            target.state = TargetState::Disconnected;
+            self.save_target(&target)
+        };
+        let completion = active.as_ref().map(ActiveConnection::stop);
+        drop(active);
+        let outcome = if let Some(done) = completion {
+            wait_stopped(done).await?;
+            DisconnectOutcome::Disconnected
+        } else {
+            DisconnectOutcome::NotConnected
+        };
+        persisted?;
+        Ok(outcome)
     }
 
     async fn status(self, _: Context) -> Result<Option<StatusReport>, IpcError> {
@@ -349,35 +289,51 @@ impl AzvpnApi for AzvpndServer {
     }
 }
 
-fn is_terminal(s: &ConnectionStatus) -> bool {
-    matches!(
-        s,
-        ConnectionStatus::OpenVpn {
-            state: VpnState::Connected,
-            ..
-        } | ConnectionStatus::Exited { .. }
-            | ConnectionStatus::Failed(_)
-    )
+pub enum Origin {
+    User,
+    Boot,
 }
 
-/// Map a terminal `ConnectionStatus` to the corresponding RPC result.
-/// Shared between the fresh-spawn path (the connect task we just
-/// launched) and the idempotent same-profile path (an in-flight
-/// converge or already-connected tunnel) so both report the same
-/// outcome to the caller.
-fn finalize_terminal(terminal: ConnectionStatus) -> Result<(), IpcError> {
-    match terminal {
-        ConnectionStatus::OpenVpn {
-            state: VpnState::Connected,
-            ..
-        } => Ok(()),
-        ConnectionStatus::Failed(reason) => Err(IpcError::OpenVpn(reason)),
-        ConnectionStatus::Exited { code } => Err(IpcError::OpenVpn(format!(
-            "openvpn exited before reaching Connected (code {code:?})"
+impl ActiveConnection {
+    fn stop(&self) -> watch::Receiver<ConnectionStatus> {
+        self.cancel.cancel();
+        self.status_rx.clone()
+    }
+}
+
+async fn wait_stopped(mut status: watch::Receiver<ConnectionStatus>) -> Result<(), IpcError> {
+    let terminal = status
+        .wait_for(|s| matches!(s, ConnectionStatus::Stopped | ConnectionStatus::Failed(_)))
+        .await
+        .map_err(|_| IpcError::Other("lost connection task".into()))?;
+    if let ConnectionStatus::Failed(reason) = &*terminal {
+        return Err(IpcError::OpenVpn(reason.clone()));
+    }
+    Ok(())
+}
+
+async fn wait_ready(
+    mut status: watch::Receiver<ConnectionStatus>,
+    cancel: &CancellationToken,
+) -> Result<(), IpcError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(IpcError::Other("connection stopped before ready".into())),
+        terminal = status.wait_for(|s| up_result(s).is_some()) => {
+            let state = terminal.map_err(|_| IpcError::Other("lost connection status".into()))?;
+            up_result(&state).expect("waited for up result")
+        }
+    }
+}
+
+fn up_result(status: &ConnectionStatus) -> Option<Result<(), IpcError>> {
+    match status {
+        ConnectionStatus::Ready { .. } => Some(Ok(())),
+        ConnectionStatus::Failed(reason) => Some(Err(IpcError::OpenVpn(reason.clone()))),
+        ConnectionStatus::Stopped => Some(Err(IpcError::Other(
+            "connection stopped before ready".into(),
         ))),
-        other => Err(IpcError::Other(format!(
-            "unexpected terminal status: {other:?}"
-        ))),
+        _ => None,
     }
 }
 
@@ -391,7 +347,6 @@ fn build_status(conn: &ActiveConnection) -> StatusReport {
     StatusReport {
         server_fqdn: conn.server_fqdn.clone(),
         profile_label: conn.profile_label.clone(),
-        mgmt_addr: conn.mgmt_addr,
         started_at: conn.started_at,
         uptime_secs,
         local_ip,
@@ -409,7 +364,13 @@ fn build_status(conn: &ActiveConnection) -> StatusReport {
 /// Read both the current openvpn state and the tunnel-local IP in one
 /// `status_rx.borrow()` — same lock, consistent snapshot.
 fn current_state_and_ip(conn: &ActiveConnection) -> (Option<VpnState>, Option<IpAddr>) {
+    if conn.cancel.is_cancelled() {
+        return (Some(VpnState::Exiting), None);
+    }
     match &*conn.status_rx.borrow() {
+        ConnectionStatus::Ready { local_ip } => (Some(VpnState::Connected), *local_ip),
+        ConnectionStatus::Stopping => (Some(VpnState::Exiting), None),
+        ConnectionStatus::Configuring => (Some(VpnState::AddRoutes), None),
         ConnectionStatus::OpenVpn { state, local_ip } => (Some(state.clone()), *local_ip),
         _ => (None, None),
     }
@@ -475,18 +436,97 @@ fn target_from_up(req: &UpRequest) -> Target {
     }
 }
 
-/// Atomically rewrite `target.json` and log a warning on failure
-/// instead of returning the error — failures here don't prevent the
-/// user's intended operation (the daemon should still bring the
-/// tunnel up / down even if persistence fails), they just mean the
-/// next reboot won't auto-converge correctly.
-fn save_target_best_effort(target: &Target) {
-    let path = target::default_path();
-    if let Err(e) = target.save(&path) {
-        error!(
-            path = %path.display(),
-            error = %e,
-            "failed to persist target state",
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt as _;
+
+    fn request(label: &str) -> UpRequest {
+        UpRequest {
+            profile_label: label.into(),
+            profile: VpnProfile::from_xml(r"<AzVpnProfile><serverlist><ServerEntry><fqdn>gw.example.invalid</fqdn></ServerEntry></serverlist><clientauth><type>cert</type></clientauth></AzVpnProfile>").unwrap(),
+            access_token: None, refresh_token: None,
+            verbose: false, ephemeral: false,
+        }
+    }
+
+    async fn active_server(
+        dir: &std::path::Path,
+    ) -> (
+        AzvpndServer,
+        watch::Sender<ConnectionStatus>,
+        CancellationToken,
+    ) {
+        let mut server = AzvpndServer::new(PathBuf::new());
+        Arc::get_mut(&mut server.state).unwrap().target_path = dir.join("target.json");
+        let req = request("A");
+        server.save_target(&target_from_up(&req)).unwrap();
+        let (status, status_rx) = watch::channel(ConnectionStatus::Configuring);
+        let cancel = CancellationToken::new();
+        *server.state.active.lock().await = Some(ActiveConnection {
+            cancel: cancel.clone(),
+            status_rx,
+            metrics_rx: watch::channel(ConnectionMetrics::default()).1,
+            pushed_rx: watch::channel(None).1,
+            profile_label: req.profile_label,
+            profile: Arc::new(req.profile),
+            server_fqdn: "gw.example.invalid".into(),
+            started_at: 0,
+        });
+        (server, status, cancel)
+    }
+
+    #[tokio::test]
+    async fn rejected_up_preserves_target_and_same_profile_waits_for_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, status, _) = active_server(tmp.path()).await;
+        let result = server
+            .clone()
+            .up(tarpc::context::current(), request("B"))
+            .await;
+        assert!(matches!(result, Err(IpcError::AlreadyConnected)));
+        assert_eq!(
+            Target::load(&server.state.target_path)
+                .profile_label
+                .as_deref(),
+            Some("A")
         );
+        let waiting = server.up(tarpc::context::current(), request("A"));
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        status.send_replace(ConnectionStatus::Ready { local_ip: None });
+        waiting.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn down_waits_for_this_connections_teardown_and_reports_failure() {
+        for failed in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (server, status, cancel) = active_server(tmp.path()).await;
+            let down = server
+                .clone()
+                .down(tarpc::context::current(), DownRequest { ephemeral: false });
+            tokio::pin!(down);
+            assert!(down.as_mut().now_or_never().is_none());
+            assert!(cancel.is_cancelled());
+            assert_eq!(
+                Target::load(&server.state.target_path).state,
+                TargetState::Disconnected
+            );
+            status.send_replace(ConnectionStatus::Stopping);
+            assert!(down.as_mut().now_or_never().is_none());
+            server.state.active.lock().await.take();
+            status.send_replace(if failed {
+                ConnectionStatus::Failed("cleanup failure".into())
+            } else {
+                ConnectionStatus::Stopped
+            });
+            let result = down.await;
+            if failed {
+                assert!(matches!(result, Err(IpcError::OpenVpn(_))));
+            } else {
+                assert!(matches!(result, Ok(DisconnectOutcome::Disconnected)));
+            }
+        }
     }
 }

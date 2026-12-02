@@ -30,6 +30,13 @@ use crate::Error;
 #[cfg(unix)]
 const DEFAULT_SOCKET: &str = "/var/run/azvpn/azvpnd.sock";
 
+/// Allow tunnel setup and OS network cleanup to finish before the RPC expires.
+pub fn connection_context() -> context::Context {
+    let mut ctx = context::current();
+    ctx.deadline = std::time::Instant::now() + Duration::from_mins(3);
+    ctx
+}
+
 /// Connect to the daemon. Honors `AZVPND_SOCKET` on Unix so dev
 /// workflows can point at a non-root socket without recompiling.
 /// After the socket is up, runs a hard wire-version handshake: any

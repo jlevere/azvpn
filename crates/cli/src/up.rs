@@ -13,22 +13,14 @@
 //! multiple, an actionable error tells the user what to do.
 //! `--ephemeral` skips the persist step for CI / one-shot use.
 
-use std::time::{Duration, Instant};
-
 use azvpn_auth::ExposeSecret;
 use azvpn_ipc::UpRequest;
 
 use crate::Result;
 use crate::auth_flow::{self, SessionStrategy};
-use crate::daemon_client::connect_to_daemon;
+use crate::daemon_client::{connect_to_daemon, connection_context};
 
 pub use crate::auth_flow::AuthMode;
-
-/// How long we let the daemon's `Up` RPC stay open. The whole
-/// device-code path runs in the CLI before we even call the daemon, so
-/// this only needs to cover openvpn handshake + first push reply —
-/// generous 3 minutes covers slow gateways.
-const UP_DEADLINE: Duration = Duration::from_mins(3);
 
 pub async fn run(
     profile_arg: Option<String>,
@@ -65,14 +57,12 @@ pub async fn run(
         ephemeral,
     };
 
-    let mut ctx = tarpc::context::current();
-    ctx.deadline = Instant::now() + UP_DEADLINE;
     if ephemeral {
         eprintln!("requesting one-shot connection from daemon (ephemeral)...");
     } else {
         eprintln!("requesting connection from daemon...");
     }
-    client.up(ctx, req).await??;
+    client.up(connection_context(), req).await??;
 
     // Set-and-forget: daemon owns the tunnel now, CLI exits. Same
     // shape as `tailscale up` / `mullvad connect` — the user told

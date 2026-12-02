@@ -182,19 +182,38 @@ pub(crate) fn parse_line(line: &str) -> Option<Event> {
 
         return Some(Event::Log {
             level,
-            message: message.to_owned(),
+            message: diagnostic(message),
         });
     }
 
     if let Some(rest) = line.strip_prefix(">INFO:") {
-        return Some(Event::Info(rest.to_owned()));
+        return Some(Event::Info(diagnostic(rest)));
     }
 
     if let Some(rest) = line.strip_prefix(">FATAL:") {
-        return Some(Event::Fatal(rest.to_owned()));
+        return Some(Event::Fatal(diagnostic(rest)));
     }
 
     None
+}
+
+/// OpenVPN can mirror commands and control packets into its free-form log.
+pub(crate) fn diagnostic(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if [
+        "management: cmd",
+        "push_reply",
+        "auth-token",
+        "password",
+        "username",
+        "echo ",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return "credential or control message omitted".into();
+    }
+    message.to_owned()
 }
 
 /// Classify a `>PASSWORD:` line. The three shapes we recognise:
@@ -226,12 +245,24 @@ fn parse_password_line(rest: &str) -> Event {
     {
         return Event::PasswordVerificationFailed { realm };
     }
-    Event::Info(rest.to_owned())
+    Event::Info("unrecognized credential notification".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_are_absent_from_free_form_diagnostics() {
+        for line in [
+            ">LOG:1,D,MANAGEMENT: CMD 'password Auth test-secret'",
+            ">LOG:1,W,unexpected PUSH_REPLY,auth-token test-secret",
+            ">PASSWORD:unknown challenge test-secret",
+        ] {
+            let event = parse_line(line).unwrap();
+            assert!(!format!("{event:?}").contains("test-secret"));
+        }
+    }
 
     #[test]
     fn parse_state_with_ip() {

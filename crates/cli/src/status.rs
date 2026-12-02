@@ -48,7 +48,6 @@ pub(crate) fn print_target_intent(target_prefix: &str, profile_prefix: &str) {
 fn print(r: &StatusReport) {
     println!("server:  {}", r.server_fqdn);
     println!("profile: {}", r.profile_label);
-    println!("mgmt:    {}", r.mgmt_addr);
     println!("uptime:  {}", format_uptime(r.uptime_secs));
     if let Some(state) = &r.state {
         println!("state:   {state:?}");
