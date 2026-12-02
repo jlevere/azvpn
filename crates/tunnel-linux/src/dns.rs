@@ -96,23 +96,12 @@ impl DnsManager {
         }
     }
 
-    /// Tear down whatever this manager installed. Logs errors rather
-    /// than propagating — we run from the connect loop's shutdown path
-    /// where there's no useful caller-side recovery. Named `revert`
-    /// (mirrors `install`) to avoid colliding with the trait method.
-    pub async fn revert(&mut self) {
+    /// Restore the host settings owned by this connection.
+    pub async fn revert(&mut self) -> Result<()> {
         match self.backend.as_mut() {
-            None => {}
-            Some(Backend::Resolved(b)) => {
-                if let Err(e) = b.clear().await {
-                    warn!(error = %e, "resolved revert-link failed");
-                }
-            }
-            Some(Backend::Direct(b)) => {
-                if let Err(e) = b.clear() {
-                    warn!(error = %e, "resolv.conf restore failed");
-                }
-            }
+            None => Ok(()),
+            Some(Backend::Resolved(b)) => b.clear().await,
+            Some(Backend::Direct(b)) => b.clear(),
         }
     }
 }
@@ -346,6 +335,7 @@ impl ResolvedBackend {
             })
             .collect();
         proxy.set_link_dns(ifindex, addrs).await?;
+        self.last_ifindex = Some(ifindex);
 
         let domains: Vec<(String, bool)> = suffixes
             .iter()
@@ -353,7 +343,6 @@ impl ResolvedBackend {
             .collect();
         proxy.set_link_domains(ifindex, domains).await?;
 
-        self.last_ifindex = Some(ifindex);
         info!(
             ifindex,
             tunnel_local = %tunnel_local,
@@ -369,7 +358,13 @@ impl ResolvedBackend {
             return Ok(());
         };
         let proxy = ResolvedProxy::new(&self.conn).await?;
-        proxy.revert_link(ifindex).await?;
+        match proxy.revert_link(ifindex).await {
+            Ok(()) => {}
+            // resolved already released its per-link settings when the tun disappeared.
+            Err(zbus::Error::MethodError(name, ..))
+                if name.as_str() == "org.freedesktop.resolve1.NoSuchLink" => {}
+            Err(e) => return Err(e.into()),
+        }
         info!(ifindex, "reverted resolved link to defaults");
         Ok(())
     }
@@ -450,10 +445,11 @@ impl DirectBackend {
     }
 
     fn clear(&mut self) -> Result<()> {
-        let Some(backup) = self.backup.take() else {
+        let Some(backup) = self.backup.as_deref() else {
             return Ok(());
         };
-        write_atomic(&self.resolv_path, &backup)?;
+        write_atomic(&self.resolv_path, backup)?;
+        self.backup = None;
         let _ = fs::remove_file(&self.backup_path);
         info!(
             path = %self.resolv_path.display(),

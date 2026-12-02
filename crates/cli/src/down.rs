@@ -6,16 +6,16 @@
 use azvpn_ipc::{DisconnectOutcome, DownRequest};
 
 use crate::Result;
-use crate::daemon_client::connect_to_daemon;
+use crate::daemon_client::{connect_to_daemon, connection_context};
 
 pub async fn run(ephemeral: bool) -> Result<()> {
     let client = connect_to_daemon().await?;
     let outcome = client
-        .down(tarpc::context::current(), DownRequest { ephemeral })
+        .down(connection_context(), DownRequest { ephemeral })
         .await??;
     match outcome {
         DisconnectOutcome::NotConnected => eprintln!("not connected"),
-        DisconnectOutcome::SignalSent => eprintln!("disconnect requested"),
+        DisconnectOutcome::Disconnected => eprintln!("disconnected"),
     }
     Ok(())
 }

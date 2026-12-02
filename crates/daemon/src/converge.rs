@@ -15,12 +15,13 @@
 //! F.3 will eventually add a longer-interval retry loop so the
 //! daemon keeps trying instead of giving up after one attempt.
 
-use azvpn_auth::{SecretString, aad_cache_key, daemon_cache::DaemonTokenCache};
+use azvpn_auth::{ExposeSecret as _, SecretString, aad_cache_key, daemon_cache::DaemonTokenCache};
 use azvpn_core::target::{self, State, TargetState};
 use azvpn_profile::AuthType;
 use tracing::{info, warn};
 
-use crate::server::AzvpndServer;
+use crate::server::{AzvpndServer, Origin};
+use azvpn_ipc::UpRequest;
 
 /// Read target state and, if the user wants `Connected`, attempt to
 /// converge. Runs as a background task spawned from `main` so the
@@ -60,12 +61,18 @@ pub async fn try_converge(server: AzvpndServer) {
         "startup converge: target says Connected; attempting auto-reconnect",
     );
 
-    // `verbose: false` for converge — boot-time logs default to the
-    // normal info level, not the user's last interactive `--verbose`
-    // preference. (Reconsider if F.4 ever surfaces a per-target
-    // verbose flag.)
     match server
-        .start_connection(profile, profile_label, access_token, target.verbose)
+        .start_connection(
+            UpRequest {
+                profile,
+                profile_label,
+                access_token: access_token.map(|t| t.expose_secret().to_owned()),
+                refresh_token: None,
+                verbose: target.verbose,
+                ephemeral: true,
+            },
+            Origin::Boot,
+        )
         .await
     {
         Ok(()) => info!("startup converge: tunnel up"),

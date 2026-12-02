@@ -300,7 +300,7 @@ impl RouteManager {
     /// Computes the diff against currently-installed routes, deletes
     /// removed entries, adds new ones — first call from an empty state
     /// adds everything, subsequent calls only touch what changed.
-    /// `EEXIST` on add is treated as success (the kernel already has it).
+    /// An existing matching kernel route can be reused without owning it.
     ///
     /// `ifindex` is the interface routes should transit. Required on
     /// Windows; harmless and recommended on Unix (makes the route
@@ -346,13 +346,12 @@ impl RouteManager {
                     // is the common case during reneg, not an error.
                     debug!(dest = %net, "route already absent");
                 }
-                Err(e) => {
-                    warn!(dest = %net, error = %e, "route delete during apply failed");
-                }
+                Err(source) => return Err(Error::Delete { dest: *net, source }),
             }
             self.installed.remove(net);
         }
 
+        self.installed_ifindex = ifindex;
         for net in &to_add {
             let route = build_route(net, gateway, ifindex);
             match self.handle.add(&route).await {
@@ -361,16 +360,21 @@ impl RouteManager {
                     self.installed.insert(*net, gateway);
                 }
                 Err(e) if is_already_exists(&e) => {
-                    debug!(dest = %net, "route already present in kernel");
-                    self.installed.insert(*net, gateway);
+                    // Reuse an equivalent route without claiming ownership of it.
+                    let existing = self.handle.list().await.map_err(Error::Handle)?;
+                    if !existing.iter().any(|r| same_route(&route, r)) {
+                        return Err(Error::Add {
+                            dest: *net,
+                            source: e,
+                        });
+                    }
+                    debug!(dest = %net, "using existing tunnel route");
                 }
                 Err(source) => {
                     return Err(Error::Add { dest: *net, source });
                 }
             }
         }
-
-        self.installed_ifindex = ifindex;
 
         info!(
             installed = self.installed.len(),
@@ -383,29 +387,31 @@ impl RouteManager {
         Ok(())
     }
 
-    /// Remove every route we previously installed. Errors per-route are
-    /// logged but don't abort — leftover routes are recoverable on next
-    /// connect, partial cleanup is better than no cleanup.
-    pub async fn clear(&mut self) {
-        let installed = std::mem::take(&mut self.installed);
-        let ifindex = self.installed_ifindex.take();
-        let count = installed.len();
-        for (net, gateway) in installed {
-            let route = build_route(&net, gateway, ifindex);
-            match self.handle.delete(&route).await {
-                Ok(()) => {}
-                Err(e) if is_not_found(&e) => {
-                    // Already gone — openvpn's tun teardown may have
-                    // removed it via auto-flush before we got here.
-                    debug!(dest = %net, "route already absent during clear");
-                }
-                Err(e) => {
-                    warn!(dest = %net, error = %e, "route delete failed");
-                }
+    /// Attempt every removal and retain failed entries for the recovery manifest.
+    pub async fn clear(&mut self) -> Result<(), Error> {
+        let mut first_error = None;
+        for (net, gateway) in std::mem::take(&mut self.installed) {
+            let route = build_route(&net, gateway, self.installed_ifindex);
+            if let Err(source) = self.handle.delete(&route).await
+                && !is_not_found(&source)
+            {
+                self.installed.insert(net, gateway);
+                first_error.get_or_insert(Error::Delete { dest: net, source });
             }
         }
-        info!(removed = count, "routes removed");
+        first_error.map_or(Ok(()), Err)
     }
+}
+
+fn same_route(wanted: &Route, actual: &Route) -> bool {
+    wanted.destination == actual.destination
+        && wanted.prefix == actual.prefix
+        && wanted
+            .ifindex
+            .is_none_or(|index| actual.ifindex == Some(index))
+        && wanted
+            .gateway
+            .is_none_or(|gateway| actual.gateway == Some(gateway))
 }
 
 /// Build a `Route` for the given CIDR + gateway, attaching `ifindex`
@@ -473,6 +479,15 @@ mod tests {
 
     fn gw(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn only_reuse_matching_preexisting_routes() {
+        let net = "10.9.0.0/16".parse().unwrap();
+        let gw = "10.8.0.1".parse().unwrap();
+        let wanted = build_route(&net, gw, Some(4));
+        assert!(same_route(&wanted, &build_route(&net, gw, Some(4))));
+        assert!(!same_route(&wanted, &build_route(&net, gw, Some(7))));
     }
 
     #[test]

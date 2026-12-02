@@ -182,7 +182,9 @@ fn clear_orphan_dns() {
     // cross-process manifest plumbing. Idempotent — does nothing
     // when the value is absent or empty.
     let mut mgr = azvpn_tunnel_windows::DnsManager::new();
-    mgr.revert();
+    if let Err(e) = mgr.revert() {
+        warn!(error = %e, "could not clear orphan DNS rules");
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]

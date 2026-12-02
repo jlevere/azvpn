@@ -23,7 +23,7 @@
 //! (tarpc / bincode don't print payload bytes); the type discipline
 //! lives in the in-memory layers above this one.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 pub use azvpn_openvpn::{AddrFamily, Ifconfig, PushOptions, PushedRoute, VpnState};
 pub use azvpn_profile::VpnProfile;
@@ -62,7 +62,8 @@ pub use identity::ClientIdentity;
 /// - 5: added `StatusReport.state` so callers can distinguish a
 ///   healthy tunnel from a wedged reneg loop (counter ticking but
 ///   stuck in `Reconnecting`)
-pub const WIRE_VERSION: u32 = 5;
+/// - 6: private child management endpoint and completed disconnect acknowledgment
+pub const WIRE_VERSION: u32 = 6;
 
 #[tarpc::service]
 pub trait AzvpnApi {
@@ -87,7 +88,7 @@ pub trait AzvpnApi {
     /// Tear down the active connection. Persists target state
     /// (`{state: Disconnected}`) unless `req.ephemeral` is set —
     /// matching `up`'s semantics. Returns `NotConnected` if there
-    /// isn't one, `SignalSent` after openvpn has received SIGTERM.
+    /// isn't one, `Disconnected` after host cleanup and child exit.
     async fn down(req: DownRequest) -> Result<DisconnectOutcome, IpcError>;
 
     /// Current connection state — `None` when no active connection.
@@ -154,7 +155,6 @@ pub struct StatusReport {
     /// user typed. Not used by the daemon for anything but echoing back
     /// to `azvpn status` / `azvpn info`.
     pub profile_label: String,
-    pub mgmt_addr: SocketAddr,
     /// Unix epoch seconds.
     pub started_at: u64,
     pub uptime_secs: u64,
@@ -234,7 +234,7 @@ pub struct TunnelRoute {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DisconnectOutcome {
     NotConnected,
-    SignalSent,
+    Disconnected,
 }
 
 /// Errors the daemon can surface to the CLI. Variants intentionally

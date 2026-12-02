@@ -23,7 +23,6 @@ mod socket;
 mod windows;
 
 use std::process::ExitCode;
-use std::time::Duration;
 
 use futures::StreamExt as _;
 use tarpc::serde_transport;
@@ -37,13 +36,6 @@ use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::server::AzvpndServer;
-
-/// How long to wait for the in-progress connection to tear down
-/// after shutdown is signaled before forcing exit. `launchd` sends
-/// SIGKILL ~5s after SIGTERM on macOS; Windows SCM enforces the
-/// `wait_hint` we report during `StopPending`. Same value works
-/// for both within margin.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
 
 #[cfg(unix)]
 #[tokio::main]
@@ -148,9 +140,9 @@ async fn run_daemon_windows(shutdown: CancellationToken) -> ExitCode {
     accept_loop_windows(listener, server.clone(), &shutdown).await;
 
     info!("shutting down — tearing down any active connection");
-    let cleanup = tokio::time::timeout(SHUTDOWN_GRACE, server.shutdown()).await;
-    if cleanup.is_err() {
-        warn!(timeout = ?SHUTDOWN_GRACE, "shutdown timed out; forcing exit");
+    if let Err(e) = server.shutdown().await {
+        error!(error = %e, "daemon shutdown failed");
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
@@ -292,9 +284,9 @@ async fn unix_main() -> ExitCode {
     accept_loop(listener, server.clone(), socket_group_gid, &shutdown).await;
 
     info!("shutting down — tearing down any active connection");
-    let cleanup = tokio::time::timeout(SHUTDOWN_GRACE, server.shutdown()).await;
-    if cleanup.is_err() {
-        warn!(timeout = ?SHUTDOWN_GRACE, "shutdown timed out; forcing exit");
+    if let Err(e) = server.shutdown().await {
+        error!(error = %e, "daemon shutdown failed");
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
@@ -402,7 +394,7 @@ fn spawn_signal_listener(shutdown: CancellationToken) {
 // `RUST_LOG=info` (the obvious thing to try) doesn't silently
 // re-enable tarpc's chatter.
 const DEFAULT_DIRECTIVES: &str = "azvpnd=info,azvpn_daemon=info,azvpn_core=info,azvpn_openvpn=info,\
-     azvpn_ipc=info,tarpc=warn,warn";
+     azvpn_ipc=info,openvpn=info,tarpc=warn,warn";
 
 fn current_directives() -> String {
     std::env::var("RUST_LOG").unwrap_or_else(|_| DEFAULT_DIRECTIVES.to_string())

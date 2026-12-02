@@ -2,12 +2,12 @@
 //!
 //! We don't implement the `OpenVPN` protocol ourselves — we shell out to
 //! reference `openvpn` 2.x and drive it through its TCP management
-//! interface (Mullvad model). This crate owns:
+//! interface. This crate owns:
 //!
 //! - [`ConfigBuilder`] — turns an Azure profile + options into an `.ovpn`
 //!   the child process reads on startup.
-//! - [`OpenVpnProcess`] — spawn / wait / kill the openvpn child, plus a
-//!   retrying `connect_management` for the mgmt-socket handshake.
+//! - [`OpenVpnProcess`] — start the child, authenticate its management connection,
+//!   and reap it during shutdown.
 //! - [`ManagementClient`] — async reader/writer over the mgmt TCP socket,
 //!   parsing the prefix-tagged log lines into typed [`Event`] values
 //!   (state transitions, push-reply payloads, byte counts).
@@ -21,10 +21,7 @@ pub use management::{
     AddrFamily, Compression, Event, Ifconfig, LogLevel, ManagementClient, PushOptions, PushedRoute,
     Realm, RedirectGateway, VpnState, ipv4_mask_to_prefix, ipv4_prefix_to_mask,
 };
-pub use process::OpenVpnProcess;
-
-use std::net::SocketAddr;
-use std::path::PathBuf;
+pub use process::{ManagementEndpoint, OpenVpnProcess};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -38,10 +35,4 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct OpenVpnConfig {
-    pub openvpn_binary: PathBuf,
-    pub management_addr: SocketAddr,
 }

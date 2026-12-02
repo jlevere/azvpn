@@ -320,41 +320,25 @@ pub(crate) fn apply_rules(
     };
 
     for id in surplus_ids {
-        if let Err(e) = delete_rule(&local_base, id) {
-            warn!(rule = %id, error = %e, "failed to delete surplus NRPT rule under local table");
-        }
-        // Try the GP table even when not currently in GP mode — a
-        // previous apply in GP mode might have left rules there
-        // that we need to clean up.
+        delete_rule(&local_base, id)?;
         if let Some(base) = &gp_base_for_delete {
-            match delete_rule(base, id) {
-                Ok(()) => gp_dirty = true,
-                Err(e) => {
-                    warn!(rule = %id, error = %e, "failed to delete surplus NRPT rule under GP table");
-                }
-            }
+            delete_rule(base, id)?;
+            gp_dirty = true;
         }
     }
 
-    let mut new_ids = Vec::with_capacity(rules.len());
+    // Record ownership before the first write so cleanup also covers partial rules.
+    let new_ids: Vec<_> = rules.iter().map(|rule| rule.id.clone()).collect();
+    save_owned_rule_ids(&new_ids)?;
     for rule in rules {
         write_rule(&local_base, rule)?;
         if let Some(base) = &gp_base_for_write {
             write_rule(base, rule)?;
             gp_dirty = true;
         }
-        new_ids.push(rule.id.clone());
     }
-
-    save_owned_rule_ids(&new_ids)?;
-
     if gp_dirty {
-        if let Err(e) = refresh_machine_policy() {
-            // GP refresh failure leaves the registry correctly
-            // populated; the rules will take effect on the next
-            // natural GP cycle (~90 min). Warn and continue.
-            warn!(error = %e, "RefreshPolicyEx failed — GP rules may lag");
-        }
+        refresh_machine_policy()?;
     }
 
     info!(
@@ -377,47 +361,29 @@ pub(crate) fn apply_rules(
 pub(crate) fn clear_rules(write_as_gp: bool) -> io::Result<()> {
     let ids = load_owned_rule_ids()?;
     let count = ids.len();
+    if count == 0 {
+        return Ok(());
+    }
     let mut gp_dirty = false;
 
     let local_base = open_base_rw(NRPT_BASE_LOCAL)?;
     let gp_base = open_base_rw(NRPT_BASE_GP)?;
     for id in &ids {
         if let Some(base) = &local_base {
-            if let Err(e) = delete_rule(base, id) {
-                warn!(rule = %id, error = %e, "failed to delete NRPT rule under local table during clear");
-            }
+            delete_rule(base, id)?;
         }
         if let Some(base) = &gp_base {
-            match delete_rule(base, id) {
-                Ok(()) => gp_dirty = true,
-                Err(e) => {
-                    warn!(rule = %id, error = %e, "failed to delete NRPT rule under GP table during clear");
-                }
-            }
+            delete_rule(base, id)?;
+            gp_dirty = true;
         }
     }
-    // Empty the tracker — keeps the key around with a zero-length
-    // multi-sz so subsequent loads find the structure intact.
-    save_owned_rule_ids(&[])?;
-
-    // If the GP NRPT key now exists but holds nothing, delete it.
-    // Resolver authoritatively trusts the GP key over local when it
-    // exists, so a leftover empty GP key would suppress our local
-    // rules on the next apply.
-    if let Ok(empty) = gp_base_key_is_empty() {
-        if empty {
-            if let Err(e) = delete_gp_base_key() {
-                warn!(error = %e, "failed to delete empty GP NRPT base key");
-            } else {
-                gp_dirty = true;
-            }
-        }
+    if gp_dirty && gp_base_key_is_empty()? {
+        delete_gp_base_key()?;
     }
-
     if gp_dirty || write_as_gp {
-        let _ = refresh_machine_policy();
+        refresh_machine_policy()?;
     }
-
+    save_owned_rule_ids(&[])?;
     info!(removed = count, "NRPT rules cleared");
     Ok(())
 }

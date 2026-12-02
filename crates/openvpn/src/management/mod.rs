@@ -18,6 +18,7 @@ mod push;
 mod state;
 
 pub use client::ManagementClient;
+pub(crate) use event::diagnostic;
 pub use event::{Event, LogLevel, Realm};
 pub use push::{
     AddrFamily, Compression, Ifconfig, PushOptions, PushedRoute, RedirectGateway,

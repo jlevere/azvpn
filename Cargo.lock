@@ -380,11 +380,15 @@ name = "azvpn-openvpn"
 version = "0.2.3"
 dependencies = [
  "azvpn-profile",
+ "futures",
+ "getrandom 0.4.2",
  "pem",
  "serde",
  "sha1 0.11.0",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
