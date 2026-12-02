@@ -2,9 +2,9 @@
 
 A command-line client for Azure point-to-site VPNs on macOS, Linux, and Windows. Connect to an Azure VPN Gateway or Virtual WAN OpenVPN endpoint, sign in with Microsoft Entra ID from a desktop or headless shell, and use private DNS names from your applications.
 
-![Installing azvpn on Debian, granting the user access, starting the service, and importing a VPN profile named work.](docs/cli-demo.gif)
+![Importing the work profile, connecting to vpn.example.com, checking the tunnel status, and disconnecting.](docs/cli-demo.gif)
 
-After this setup, log back in for the group change to take effect, then run `azvpn up --profile work` to sign in and connect.
+This session uses a local OpenVPN gateway. With an Entra ID profile, `azvpn up` also prompts you to sign in when needed.
 
 ## Install
 
