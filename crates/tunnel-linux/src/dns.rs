@@ -23,10 +23,10 @@
 
 #![cfg(target_os = "linux")]
 
-use std::ffi::CString;
 use std::fs;
 use std::io::Write as _;
 use std::net::IpAddr;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
@@ -39,6 +39,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("couldn't find network interface bound to tunnel IP {0}")]
     InterfaceNotFound(IpAddr),
+    #[error("multiple network interfaces have tunnel IP {0}; cannot safely assign DNS")]
+    AmbiguousInterface(IpAddr),
     #[error("apply called without a tunnel-local IP — Linux needs one to scope SetLinkDNS")]
     MissingTunnelLocal,
 }
@@ -166,8 +168,7 @@ async fn detect_backend() -> Backend {
             warn!(
                 "/etc/resolv.conf is managed by NetworkManager and NM is not \
                  delegating DNS to systemd-resolved — falling back to direct \
-                 file. NM may briefly overwrite our DNS until the next CONNECTED \
-                 reapply lands."
+                 file. Subsequent NetworkManager changes take precedence."
             );
         }
         (ResolvSignal::Resolvconf, _) => {
@@ -355,7 +356,7 @@ impl ResolvedBackend {
     }
 
     async fn clear(&mut self) -> Result<()> {
-        let Some(ifindex) = self.last_ifindex.take() else {
+        let Some(ifindex) = self.last_ifindex else {
             return Ok(());
         };
         let proxy = ResolvedProxy::new(&self.conn).await?;
@@ -366,33 +367,25 @@ impl ResolvedBackend {
                 if name.as_str() == "org.freedesktop.resolve1.NoSuchLink" => {}
             Err(e) => return Err(e.into()),
         }
+        self.last_ifindex = None;
         info!(ifindex, "reverted resolved link to defaults");
         Ok(())
     }
 }
 
-/// Enumerate local interfaces and return the `ifindex` of the one
-/// whose addresses include `addr`. The tunnel-local IP we got from
-/// the openvpn push-reply is assigned to exactly one interface (the
-/// tun device openvpn just opened); any other match would be a
-/// double-assignment we'd want to flag anyway.
+/// Two VPNs may assign the same local IP. Only configure a link when
+/// the address from OpenVPN identifies it unambiguously.
 fn find_ifindex_by_local_ip(addr: IpAddr) -> Result<i32> {
-    for iface in if_addrs::get_if_addrs()? {
-        if iface.addr.ip() != addr {
-            continue;
-        }
-        let cname =
-            CString::new(iface.name.as_bytes()).map_err(|_| Error::InterfaceNotFound(addr))?;
-        // SAFETY: if_nametoindex is async-signal-safe and takes a
-        // NUL-terminated C string. We supply both. Returns 0 on
-        // failure (interface name not found), nonzero index otherwise.
-        #[allow(unsafe_code)]
-        let index = unsafe { libc::if_nametoindex(cname.as_ptr()) };
-        if index != 0 {
-            return Ok(index as i32);
-        }
+    let interfaces = if_addrs::get_if_addrs()?;
+    let mut matches = interfaces.iter().filter(|iface| iface.ip() == addr);
+    let first = matches.next().ok_or(Error::InterfaceNotFound(addr))?;
+    if matches.any(|other| other.name != first.name) {
+        return Err(Error::AmbiguousInterface(addr));
     }
-    Err(Error::InterfaceNotFound(addr))
+    first
+        .index
+        .and_then(|index| i32::try_from(index).ok())
+        .ok_or(Error::InterfaceNotFound(addr))
 }
 
 // ─── direct /etc/resolv.conf backend ────────────────────────────────
@@ -401,10 +394,7 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 const RESOLV_CONF_BAK: &str = "/var/run/azvpn/resolv.conf.bak";
 
 struct DirectBackend {
-    /// In-memory copy of pre-takeover `resolv.conf` content. `Some`
-    /// only between `apply` and `clear`; restoration uses it (and
-    /// `RESOLV_CONF_BAK` on disk for crash-resume).
-    backup: Option<Vec<u8>>,
+    edit: Option<ResolvConfEdit>,
     /// Paths are pinned in fields so the test suite can swap them
     /// for tempfile-based ones. Production code uses `default()`
     /// which fills in the system paths above.
@@ -412,30 +402,64 @@ struct DirectBackend {
     backup_path: PathBuf,
 }
 
+/// The fallback edits a single global resolver file. Keep the exact target
+/// and bytes we installed so a subsequent writer can take ownership.
+struct ResolvConfEdit {
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+    installed: Vec<u8>,
+}
+
+fn resolver_target(path: &Path) -> std::io::Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::canonicalize(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path.to_owned()),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_if_present(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl DirectBackend {
     fn new() -> Self {
         Self {
-            backup: None,
+            edit: None,
             resolv_path: PathBuf::from(RESOLV_CONF),
             backup_path: PathBuf::from(RESOLV_CONF_BAK),
         }
     }
 
     fn apply(&mut self, suffixes: &[&str], servers: &[IpAddr]) -> Result<()> {
-        if self.backup.is_none() {
-            let current = fs::read(&self.resolv_path).unwrap_or_default();
-            // Persist the snapshot to disk too — if azvpnd dies before
-            // it can call clear(), the cleanup-manifest restart path
-            // can spot this file and restore.
-            if let Some(parent) = self.backup_path.parent() {
-                let _ = fs::create_dir_all(parent);
+        let path = resolver_target(&self.resolv_path)?;
+        let current = read_if_present(&path)?;
+        let body = render_resolv_conf(suffixes, servers).into_bytes();
+        if let Some(edit) = &mut self.edit {
+            if edit.path != path || current.as_ref() != Some(&edit.installed) {
+                return Err(std::io::Error::other(
+                    "another DNS manager changed resolv.conf during the VPN session",
+                )
+                .into());
             }
-            fs::write(&self.backup_path, &current)?;
-            self.backup = Some(current);
+            write_atomic(&path, &body)?;
+            edit.installed = body;
+        } else {
+            if let Some(parent) = self.backup_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&self.backup_path, current.as_deref().unwrap_or_default())?;
+            write_atomic(&path, &body)?;
+            self.edit = Some(ResolvConfEdit {
+                path,
+                original: current,
+                installed: body,
+            });
         }
-
-        let body = render_resolv_conf(suffixes, servers);
-        write_atomic(&self.resolv_path, body.as_bytes())?;
         info!(
             path = %self.resolv_path.display(),
             suffixes = ?suffixes,
@@ -446,16 +470,28 @@ impl DirectBackend {
     }
 
     fn clear(&mut self) -> Result<()> {
-        let Some(backup) = self.backup.as_deref() else {
+        let Some(edit) = &self.edit else {
             return Ok(());
         };
-        write_atomic(&self.resolv_path, backup)?;
-        self.backup = None;
+        // A manager may have replaced our former target with a symlink or
+        // another file, or removed it. Leave its replacement in place.
+        let regular_file = match fs::symlink_metadata(&edit.path) {
+            Ok(meta) => meta.is_file(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if regular_file && read_if_present(&edit.path)?.as_ref() == Some(&edit.installed) {
+            if let Some(original) = &edit.original {
+                write_atomic(&edit.path, original)?;
+            } else {
+                fs::remove_file(&edit.path)?;
+            }
+            info!(path = %edit.path.display(), "restored resolver configuration");
+        } else {
+            info!(path = %edit.path.display(), "preserving external resolver change");
+        }
+        self.edit = None;
         let _ = fs::remove_file(&self.backup_path);
-        info!(
-            path = %self.resolv_path.display(),
-            "restored /etc/resolv.conf from snapshot"
-        );
         Ok(())
     }
 }
@@ -488,16 +524,23 @@ fn render_resolv_conf(suffixes: &[&str], servers: &[IpAddr]) -> String {
 /// process dies mid-write — at worst the previous content stays.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(
-        ".{}.azvpn.tmp",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-    ));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".azvpn-resolv-")
+        .permissions(fs::Permissions::from_mode(0o644))
+        .tempfile_in(parent)?;
+    match fs::metadata(path) {
+        Ok(meta) => {
+            // A manager-owned symlink target must remain writable by its owner.
+            tmp.as_file().set_permissions(meta.permissions())?;
+            std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), Some(meta.gid()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    fs::rename(&tmp, path)
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -576,7 +619,7 @@ mod tests {
         fs::write(&resolv, original).unwrap();
 
         let mut be = DirectBackend {
-            backup: None,
+            edit: None,
             resolv_path: resolv.clone(),
             backup_path: backup.clone(),
         };
@@ -593,6 +636,36 @@ mod tests {
         be.clear().unwrap();
         assert_eq!(fs::read(&resolv).unwrap(), original);
         assert!(!backup.exists(), "backup file should be removed on restore");
+    }
+
+    #[test]
+    fn direct_backend_preserves_foreign_changes_on_reapply_and_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("managed.conf");
+        let resolv = dir.path().join("resolv.conf");
+        let foreign = b"nameserver 192.0.2.54\n";
+        fs::write(&target, b"nameserver 192.0.2.1\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&target, &resolv).unwrap();
+        let mut backend = DirectBackend {
+            edit: None,
+            resolv_path: resolv.clone(),
+            backup_path: dir.path().join("resolv.conf.bak"),
+        };
+        backend
+            .apply(&["corp.example"], &[ip("192.0.2.53")])
+            .unwrap();
+        assert_eq!(fs::read_link(&resolv).unwrap(), target);
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o640);
+        fs::write(&target, foreign).unwrap();
+        assert!(
+            backend
+                .apply(&["new.example"], &[ip("192.0.2.55")])
+                .is_err()
+        );
+        backend.clear().unwrap();
+        assert_eq!(fs::read_link(&resolv).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), foreign);
     }
 
     #[test]
@@ -638,7 +711,7 @@ mod tests {
     fn direct_backend_clear_without_apply_is_noop() {
         let dir = tempfile::tempdir().unwrap();
         let mut be = DirectBackend {
-            backup: None,
+            edit: None,
             resolv_path: dir.path().join("resolv.conf"),
             backup_path: dir.path().join("resolv.conf.bak"),
         };

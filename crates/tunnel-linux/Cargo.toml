@@ -20,8 +20,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 zbus = { workspace = true }
-
-[dev-dependencies]
 tempfile = { workspace = true }
 
 [lints]
