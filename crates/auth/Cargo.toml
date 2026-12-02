@@ -29,3 +29,6 @@ tempfile = { workspace = true }
 
 [lints]
 workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Security_Authentication_Web_Core", "Security_Credentials"] }

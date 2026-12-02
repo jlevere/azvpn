@@ -63,7 +63,8 @@ pub use identity::ClientIdentity;
 ///   healthy tunnel from a wedged reneg loop (counter ticking but
 ///   stuck in `Reconnecting`)
 /// - 6: private child management endpoint and completed disconnect acknowledgment
-pub const WIRE_VERSION: u32 = 6;
+/// - 7: Windows Personal-store selection in the connection profile
+pub const WIRE_VERSION: u32 = 7;
 
 #[tarpc::service]
 pub trait AzvpnApi {

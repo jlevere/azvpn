@@ -24,12 +24,28 @@ pub struct ResolvedProfile {
 /// otherwise the single registered profile is used, with clear
 /// "no profiles" / "multiple — pick one" errors at the boundaries.
 /// See [`profile_store`] for the resolution rules.
-pub fn resolve_profile(cli_profile: Option<&str>) -> Result<ResolvedProfile> {
+pub fn resolve_profile(cli_profile: Option<&str>, mode: AuthMode) -> Result<ResolvedProfile> {
     let path = match cli_profile {
         Some(arg) => profile_store::resolve_arg(arg)?,
         None => profile_store::resolve_default()?,
     };
     let profile = VpnProfile::from_file(&path)?;
+    #[cfg(windows)]
+    let profile = {
+        let mut profile = profile;
+        if let Some(aad) = profile.clientauth.aad.as_mut() {
+            match mode {
+                AuthMode::DeviceSso => aad.enabledevicesso = Some(true),
+                AuthMode::Interactive | AuthMode::DeviceCode if aad.uses_device_sso() => {
+                    aad.enabledevicesso = Some(false);
+                }
+                _ => {}
+            }
+        }
+        profile
+    };
+    #[cfg(not(windows))]
+    let _ = mode;
     Ok(ResolvedProfile {
         label: path.display().to_string(),
         profile,
@@ -50,6 +66,9 @@ pub enum AuthMode {
     Interactive,
     /// Force device-code — required over SSH or in CI.
     DeviceCode,
+    /// Use the signed-in Windows work account without opening a browser.
+    #[cfg(windows)]
+    DeviceSso,
 }
 
 /// Token strategy. `up` accepts a cached AT if it's still valid;
@@ -106,6 +125,27 @@ pub async fn acquire(
                 azvpn_core::Error::Other("AAD auth requires <aad> config block".into())
             })?;
             let aad_config = AadConfig::from(aad_profile);
+            #[cfg(windows)]
+            if matches!(auth_mode, AuthMode::DeviceSso)
+                || (matches!(auth_mode, AuthMode::Auto) && aad_profile.uses_device_sso())
+            {
+                if aad_profile.disable_sso == Some(true) {
+                    return Err(azvpn_auth::Error::TokenAcquisition(
+                        "this profile disables SSO".into(),
+                    )
+                    .into());
+                }
+                let token = azvpn_auth::windows_sso::acquire(&aad_config).await?;
+                return Ok(AadTokens {
+                    access_token: Some(token),
+                    refresh_token: None,
+                });
+            }
+            if !aad_profile.permits_saved_signin() {
+                return Ok(AadTokens::from_token(
+                    &acquire_interactively(aad_config, auth_mode).await?,
+                ));
+            }
             let cache = TokenCache::for_profile(CacheKey::from(&aad_config));
 
             // Single backend read covers both the fresh-AT and the
@@ -127,7 +167,8 @@ pub async fn acquire(
                 return Ok(AadTokens::from_token(&refreshed));
             }
 
-            let token = acquire_interactively(aad_config, &cache, auth_mode).await?;
+            let token = acquire_interactively(aad_config, auth_mode).await?;
+            cache.save(&token);
             Ok(AadTokens::from_token(&token))
         }
     }
@@ -174,13 +215,16 @@ enum ResolvedAuth {
 /// auth-code first (better UX), falls back to device-code only if the
 /// loopback can't bind (port 2023 in use). Explicit modes never fall
 /// back — the caller asked for a specific path.
-async fn acquire_interactively(
-    config: AadConfig,
-    cache: &TokenCache,
-    mode: AuthMode,
-) -> Result<Token> {
+async fn acquire_interactively(config: AadConfig, mode: AuthMode) -> Result<Token> {
     let allow_fallback = matches!(mode, AuthMode::Auto);
     let resolved = match mode {
+        #[cfg(windows)]
+        AuthMode::DeviceSso => {
+            return Err(azvpn_auth::Error::TokenAcquisition(
+                "device SSO requires the Windows broker".into(),
+            )
+            .into());
+        }
         AuthMode::DeviceCode => ResolvedAuth::DeviceCode,
         AuthMode::Auto if looks_headless() => ResolvedAuth::DeviceCode,
         AuthMode::Interactive | AuthMode::Auto => ResolvedAuth::Interactive,
@@ -196,7 +240,6 @@ async fn acquire_interactively(
         },
         ResolvedAuth::DeviceCode => run_device_code(config).await?,
     };
-    cache.save(&token);
     Ok(token)
 }
 

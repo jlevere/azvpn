@@ -56,6 +56,8 @@ pub struct ConnectOptions {
     pub profile: Arc<VpnProfile>,
     pub profile_label: String,
     pub openvpn_binary: PathBuf,
+    #[cfg(windows)]
+    pub certificate_owner: Option<(String, u32)>,
     pub verbose: bool,
 }
 
@@ -232,6 +234,10 @@ async fn attempt(
         profile,
         auth_file.as_deref(),
         opts.verbose,
+        #[cfg(windows)]
+        opts.certificate_owner
+            .as_ref()
+            .map(|(sid, session)| (sid.as_str(), *session)),
     )
     .await
     {
@@ -444,12 +450,12 @@ async fn drive_tunnel(
                 };
                 let configure = matches!(&event, Event::PushReply(_) | Event::State { state: VpnState::Connected, .. });
                 match event {
-                    Event::State { state, local_ip } => {
+                    Event::State { state, local_ip, remote_ip } => {
                         if state == VpnState::Connected {
                             if let (Some(watcher), Some(ip)) = (netmon.as_mut(), local_ip) {
                                 watcher.set_self_ips([ip]);
                             }
-                            connected_state = Some(ConnectionStatus::Ready { local_ip });
+                            connected_state = Some((ConnectionStatus::Ready { local_ip }, remote_ip));
                             updates.status.send_replace(ConnectionStatus::Configuring);
                             // The kernel may have reassigned old routes when the tun reopened.
                             if let Err(e) = route_manager.clear().await {
@@ -516,16 +522,13 @@ async fn drive_tunnel(
                         tracing::error!("openvpn fatal: {msg}");
                         let status_msg = format!("openvpn fatal: {msg}");
                         record_error(&status_msg);
-                        // openvpn will exit on its own after emitting >FATAL:,
-                        // so we don't need to signal it — just stop pumping
-                        // events and let the wait() at loop exit reap it.
-                        // FATAL is the umbrella for TLS / cert-chain /
-                        // gateway-side errors that may or may not be
-                        // transient. Without explicit classification of
-                        // the message text, treat as transient so the
-                        // retry loop gets a chance — at worst we burn
-                        // the budget on a non-fixable issue and surface
-                        // the final error to the caller.
+                        // A local store selection failure needs a different certificate
+                        // or a signed-in owner. Reconnecting cannot change either.
+                        if profile.clientauth.auth_type == azvpn_profile::AuthType::Certificate
+                            && msg.starts_with("Cannot load certificate \"AZVPN-")
+                        {
+                            break AttemptOutcome::Fatal(Error::Other(status_msg));
+                        }
                         break AttemptOutcome::Transient(Error::Other(status_msg));
                     }
                     Event::PushReply(opts) => {
@@ -567,9 +570,9 @@ async fn drive_tunnel(
                         traffic.record(rx, tx, &updates.metrics);
                     }
                 }
-                if configure && let (Some(state), Some(options)) = (&connected_state, &push_opts) {
+                if configure && let (Some((state, peer)), Some(options)) = (&connected_state, &push_opts) {
                     updates.status.send_replace(ConnectionStatus::Configuring);
-                    if let Err(e) = apply::tunnel_state(dns_manager.as_mut(), &mut route_manager, profile, options, &updates.metrics).await {
+                    if let Err(e) = apply::tunnel_state(dns_manager.as_mut(), &mut route_manager, profile, options, *peer, &updates.metrics).await {
                         record_error(&e.to_string());
                         break AttemptOutcome::Fatal(e);
                     }

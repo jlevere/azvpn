@@ -17,6 +17,9 @@
 
 mod auth_code;
 mod cache_shared;
+#[cfg(windows)]
+pub mod windows_sso;
+
 pub mod cloud;
 pub mod daemon_cache;
 mod device_code;
@@ -140,6 +143,7 @@ pub struct AadConfig {
     /// configure gateway-side access policies on group membership
     /// need this — without it, the gateway sees an empty group set.
     pub enable_groups: bool,
+    pub require_fresh_signin: bool,
 }
 
 impl AadConfig {
@@ -179,6 +183,7 @@ impl From<&azvpn_profile::AadConfig> for AadConfig {
             issuer: profile.issuer.clone(),
             application_id: profile.applicationid.clone(),
             enable_groups: profile.enablegrouptoken.unwrap_or(false),
+            require_fresh_signin: profile.disable_sso == Some(true),
         }
     }
 }
@@ -194,6 +199,9 @@ pub fn aad_cache_key(profile: &azvpn_profile::VpnProfile) -> Option<CacheKey> {
         return None;
     }
     let aad_profile = profile.clientauth.aad.as_ref()?;
+    if !aad_profile.permits_saved_signin() {
+        return None;
+    }
     let config = AadConfig::from(aad_profile);
     Some(CacheKey::from(&config))
 }

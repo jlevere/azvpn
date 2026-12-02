@@ -59,9 +59,8 @@ pub struct Ifconfig {
 /// struct (rather than bitflags) because the flag count is small and a
 /// typed accessor reads better at the apply site.
 ///
-/// Presence of *any* of these flags is the signal that we should route
-/// the default destination through the tunnel (full-tunnel mode);
-/// `is_full_tunnel()` rolls that up.
+/// A bare directive redirects IPv4. The `!ipv4` and `ipv6` flags select
+/// which address families to redirect.
 // 8 named boolean sub-flags map 1:1 to OpenVPN's `redirect-gateway`
 // directive's sub-keywords (def1 / local / bypass-dhcp / …). Bitflags
 // would obscure the semantics — these aren't bitmask positions, they're
@@ -124,24 +123,14 @@ impl RedirectGateway {
     /// `def1` routes.
     #[must_use]
     pub fn is_full_tunnel(&self) -> bool {
-        // Any sub-flag presence means redirect-gateway was set on the
-        // wire. !ipv4 alone (without ipv6) is incoherent but still
-        // counts as "redirect mode active" for status purposes.
-        self.def1
-            || self.local
-            || self.autolocal
-            || self.bypass_dhcp
-            || self.bypass_dns
-            || self.block_local
-            || self.ipv6
-            || self.no_ipv4
+        self.covers_ipv4() || self.covers_ipv6()
     }
 
     /// Should the apply path install IPv4 default-redirect routes?
     /// Tracks the `!ipv4` opt-out.
     #[must_use]
     pub fn covers_ipv4(&self) -> bool {
-        !self.no_ipv4 && self.is_full_tunnel()
+        !self.no_ipv4
     }
 
     /// Should the apply path install IPv6 default-redirect routes?
@@ -678,7 +667,8 @@ mod tests {
     fn redirect_gateway_no_args_still_recognised() {
         let opts = PushOptions::parse("redirect-gateway,topology subnet");
         let rg = opts.redirect_gateway.unwrap();
-        assert!(!rg.is_full_tunnel());
+        assert!(rg.covers_ipv4());
+        assert!(!rg.covers_ipv6());
     }
 
     #[test]

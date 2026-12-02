@@ -44,6 +44,8 @@ struct ActiveConnection {
     metrics_rx: watch::Receiver<ConnectionMetrics>,
     server_fqdn: String,
     profile_label: String,
+    #[cfg(windows)]
+    certificate_owner: Option<(String, u32)>,
     profile: Arc<VpnProfile>,
     started_at: u64,
 }
@@ -118,6 +120,39 @@ impl AzvpndServer {
         if matches!(origin, Origin::Boot) && self.state.user_intent_seen.is_cancelled() {
             return Err(IpcError::Other("startup target superseded".into()));
         }
+        if req.profile.clientauth.auth_type == AuthType::Certificate
+            && let Some(cert) = &req.profile.clientauth.cert
+        {
+            cert.validate_store_selector()
+                .map_err(|e| IpcError::Profile(e.to_string()))?;
+        }
+        #[cfg(windows)]
+        let certificate_owner = if req.profile.clientauth.auth_type == AuthType::Certificate
+            && req
+                .profile
+                .clientauth
+                .cert
+                .as_ref()
+                .map(|cert| cert.store)
+                .unwrap_or_default()
+                == azvpn_profile::CertificateStore::User
+        {
+            let Some(ClientIdentity::Windows(user)) = self.identity.as_deref() else {
+                return Err(IpcError::Profile(
+                    "user certificate connections require a signed-in caller".into(),
+                ));
+            };
+            Some((user.sid.clone(), user.session_id))
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        if active
+            .as_ref()
+            .is_some_and(|conn| conn.certificate_owner != certificate_owner)
+        {
+            return Err(IpcError::AlreadyConnected);
+        }
         if let Some(conn) = active.as_ref()
             && (conn.cancel.is_cancelled()
                 || conn.profile_label != req.profile_label
@@ -146,12 +181,14 @@ impl AzvpndServer {
             return wait_ready(status, &cancel).await;
         }
 
-        let refresh = build_bearer_refresh(&req.profile);
+        let refresh = build_bearer_refresh(&req, &origin);
         let profile = Arc::new(req.profile);
         let opts = ConnectOptions {
             profile: profile.clone(),
             profile_label: req.profile_label.clone(),
             openvpn_binary: self.state.openvpn_binary.clone(),
+            #[cfg(windows)]
+            certificate_owner: certificate_owner.clone(),
             verbose: req.verbose,
         };
 
@@ -166,6 +203,8 @@ impl AzvpndServer {
             metrics_rx,
             server_fqdn,
             profile,
+            #[cfg(windows)]
+            certificate_owner,
             profile_label: req.profile_label,
             started_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -381,9 +420,32 @@ fn current_state_and_ip(conn: &ActiveConnection) -> (Option<VpnState>, Option<Ip
 /// against the daemon-scope RT cache, so a fresh AT lands in the next
 /// openvpn child's `auth-user-pass` file. Cert / username-pass profiles
 /// (and AAD profiles missing an `<aad>` block) return `None`.
-fn build_bearer_refresh(profile: &VpnProfile) -> Option<BearerRefresh> {
-    if !matches!(profile.clientauth.auth_type, AuthType::Aad) {
+fn build_bearer_refresh(req: &UpRequest, origin: &Origin) -> Option<BearerRefresh> {
+    let profile = &req.profile;
+    if profile.clientauth.auth_type != AuthType::Aad {
         return None;
+    }
+    let aad = profile.clientauth.aad.as_ref()?;
+    if (req.ephemeral && matches!(origin, Origin::User)) || !aad.permits_saved_signin() {
+        let refresh_token = Arc::new(Mutex::new(SecretString::from(req.refresh_token.clone()?)));
+        let config = azvpn_auth::AadConfig::from(aad);
+        return Some(Arc::new(move || {
+            let config = config.clone();
+            let refresh_token = refresh_token.clone();
+            Box::pin(async move {
+                let mut current = refresh_token.lock().await;
+                let grant = azvpn_auth::RefreshGrant::new(&config.tenant_id, config.client_id())
+                    .map_err(|e| e.to_string())?;
+                let token = grant
+                    .exchange(current.expose_secret(), &config.default_scope())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(rotated) = token.refresh_token {
+                    *current = rotated;
+                }
+                Ok(Some(token.access_token.expose_secret().to_owned()))
+            })
+        }));
     }
     // Arc the captures so each invocation bumps a refcount instead of
     // deep-cloning a parsed-XML profile + cache-key strings.
@@ -444,7 +506,7 @@ mod tests {
     fn request(label: &str) -> UpRequest {
         UpRequest {
             profile_label: label.into(),
-            profile: VpnProfile::from_xml(r"<AzVpnProfile><serverlist><ServerEntry><fqdn>gw.example.invalid</fqdn></ServerEntry></serverlist><clientauth><type>cert</type></clientauth></AzVpnProfile>").unwrap(),
+            profile: VpnProfile::from_xml(r"<AzVpnProfile><serverlist><ServerEntry><fqdn>gw.example.invalid</fqdn></ServerEntry></serverlist><clientauth><type>cert</type><cert><store>machine</store></cert></clientauth></AzVpnProfile>").unwrap(),
             access_token: None, refresh_token: None,
             verbose: false, ephemeral: false,
         }
@@ -468,12 +530,27 @@ mod tests {
             status_rx,
             metrics_rx: watch::channel(ConnectionMetrics::default()).1,
             pushed_rx: watch::channel(None).1,
+            #[cfg(windows)]
+            certificate_owner: None,
             profile_label: req.profile_label,
             profile: Arc::new(req.profile),
             server_fqdn: "gw.example.invalid".into(),
             started_at: 0,
         });
         (server, status, cancel)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn user_certificate_requires_a_caller_before_saving_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = AzvpndServer::new(PathBuf::new());
+        Arc::get_mut(&mut server.state).unwrap().target_path = tmp.path().join("target.json");
+        let mut req = request("user certificate");
+        req.profile.clientauth.cert.as_mut().unwrap().store = azvpn_profile::CertificateStore::User;
+        let result = server.start_connection(req, Origin::Boot).await;
+        assert!(matches!(result, Err(IpcError::Profile(_))));
+        assert!(!server.state.target_path.exists());
     }
 
     #[tokio::test]

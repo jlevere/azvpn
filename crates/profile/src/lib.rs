@@ -78,14 +78,59 @@ pub enum AuthType {
     Radius,
 }
 
-/// Client-certificate auth config. All three fields are optional in the
-/// wire format — a populated profile has at least `hash` (thumbprint of a
-/// cert in the OS store) or `certificatedata` (inline PEM/PFX).
+/// Optional selectors for a client certificate. An empty selector requires a unique match.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ClientCert {
+    /// Windows Personal store containing the client identity.
+    #[serde(default)]
+    pub store: CertificateStore,
     pub hash: Option<String>,
     pub issuer: Option<String>,
     pub certificatedata: Option<String>,
+}
+
+impl ClientCert {
+    pub fn validate_store_selector(&self) -> Result<(), Error> {
+        if self
+            .certificatedata
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(Error::Validation("choose a Personal-store certificate by thumbprint or issuer; embedded credentials are unsupported".into()));
+        }
+        if let Some(hash) = &self.hash {
+            let mut digits = hash
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace() && *c != ':');
+            if !hash.trim().is_empty()
+                && (digits.clone().count() != 40 || !digits.all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(Error::Validation(
+                    "invalid client certificate SHA-1 thumbprint".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CertificateStore {
+    #[default]
+    User,
+    Machine,
+}
+
+impl std::str::FromStr for CertificateStore {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "user" => Ok(Self::User),
+            "machine" => Ok(Self::Machine),
+            _ => Err("choose user or machine".into()),
+        }
+    }
 }
 
 /// Username + password credentials. Gateways generally don't ship these
@@ -117,6 +162,16 @@ pub struct AadConfig {
 }
 
 impl AadConfig {
+    pub fn uses_device_sso(&self) -> bool {
+        cfg!(windows) && self.enabledevicesso == Some(true) && self.disable_sso != Some(true)
+    }
+
+    pub fn permits_saved_signin(&self) -> bool {
+        self.cachesigninuser != Some(false)
+            && self.disable_sso != Some(true)
+            && !self.uses_device_sso()
+    }
+
     pub fn tenant_id(&self) -> &str {
         self.tenant
             .trim_end_matches('/')
@@ -327,6 +382,27 @@ mod tests {
     use super::*;
 
     const REAL_PROFILE_XML: &str = r"<AzVpnProfile><any>true</any><version>1</version><name>test-profile</name><secondaryProfileName>None</secondaryProfileName><serverlist><ServerEntry><fqdn>wan.example.vpn.azure.com</fqdn><displayname>wan.example.vpn.azure.com</displayname></ServerEntry></serverlist><clientauth><type>aad</type><aad><issuer>https://sts.windows.net/00000000-0000-0000-0000-000000000000/</issuer><tenant>https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/</tenant><audience>41b23e61-6c1e-4545-b367-cd054e0ed4b4</audience><cachesigninuser>true</cachesigninuser><disableSso>true</disableSso><enablegrouptoken>true</enablegrouptoken></aad></clientauth><protocolconfig><sslprotocolConfig><transportprotocol>tcp</transportprotocol></sslprotocolConfig></protocolconfig><clientconfig></clientconfig><servervalidation><serversecret>deadbeef</serversecret><cert><hash>df3c24f9bfd666761b268073fe06d1cc8d4f82a4</hash><ekulist></ekulist><issuer></issuer><certificatedata></certificatedata></cert></servervalidation></AzVpnProfile>";
+
+    #[test]
+    fn aad_saved_signin_follows_profile_policy() {
+        let mut aad = VpnProfile::from_xml(REAL_PROFILE_XML)
+            .unwrap()
+            .clientauth
+            .aad
+            .unwrap();
+        aad.disable_sso = None;
+        aad.cachesigninuser = None;
+        assert!(aad.permits_saved_signin());
+        aad.cachesigninuser = Some(false);
+        assert!(!aad.permits_saved_signin());
+        aad.cachesigninuser = Some(true);
+        aad.enabledevicesso = Some(true);
+        assert_eq!(aad.uses_device_sso(), cfg!(windows));
+        assert_eq!(aad.permits_saved_signin(), !cfg!(windows));
+        aad.disable_sso = Some(true);
+        assert!(!aad.uses_device_sso());
+        assert!(!aad.permits_saved_signin());
+    }
 
     #[test]
     fn parse_real_profile() {

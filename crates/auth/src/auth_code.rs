@@ -106,7 +106,14 @@ impl AuthCodeFlow {
             // it AAD silently re-uses whatever session the browser
             // already has, which is confusing when the user has
             // multiple work accounts.
-            .add_extra_param("prompt", "select_account");
+            .add_extra_param(
+                "prompt",
+                if self.config.require_fresh_signin {
+                    "login"
+                } else {
+                    "select_account"
+                },
+            );
 
         if self.config.enable_groups {
             authorize = authorize.add_extra_param("claims", crate::GROUPS_CLAIMS_JSON);

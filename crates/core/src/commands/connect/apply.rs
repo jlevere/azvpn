@@ -3,6 +3,9 @@
 //! every push-reply — the first call installs, every later call diffs
 //! and only changes what actually moved.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
+
 use azvpn_openvpn::{PushOptions, PushedRoute};
 use azvpn_profile::VpnProfile;
 use ipnet::IpNet;
@@ -21,10 +24,11 @@ pub(super) async fn tunnel_state(
     route_manager: &mut RouteManager,
     profile: &VpnProfile,
     push_opts: &PushOptions,
+    peer: Option<IpAddr>,
     metrics_tx: &watch::Sender<ConnectionMetrics>,
 ) -> Result<()> {
     apply_dns(dns_manager, profile, push_opts, metrics_tx).await?;
-    let result = apply_routes(route_manager, push_opts).await;
+    let result = apply_routes(route_manager, profile, push_opts, peer).await;
     record_cleanup_manifest(route_manager);
     result
 }
@@ -35,14 +39,7 @@ pub(super) async fn tunnel_state(
 /// path already handles defensively. Logging warns on the way out.
 pub(super) fn record_cleanup_manifest(route_manager: &RouteManager) {
     let manifest = cleanup::Manifest {
-        routes: route_manager
-            .installed_routes()
-            .into_iter()
-            .map(|(destination, gateway)| cleanup::RouteEntry {
-                destination,
-                gateway,
-            })
-            .collect(),
+        routes: route_manager.installed_routes(),
     };
     let path = cleanup::default_path();
     if let Err(e) = manifest.save(&path) {
@@ -50,36 +47,101 @@ pub(super) fn record_cleanup_manifest(route_manager: &RouteManager) {
     }
 }
 
-async fn apply_routes(manager: &mut RouteManager, push_opts: &PushOptions) -> Result<()> {
-    let Some(gateway) = push_opts.route_gateway else {
-        if !push_opts.routes.is_empty() || push_opts.redirect_gateway.is_some() {
-            return Err(crate::Error::Other(
-                "gateway pushed routes without a route gateway".into(),
-            ));
+/// Remove an excluded range from a tunnel prefix. The uncovered addresses use
+/// the host's existing routing policy, including on-link LAN routes and other VPNs.
+fn include_except(net: IpNet, exclusions: &[IpNet], output: &mut Vec<IpNet>) {
+    if exclusions.iter().any(|excluded| excluded.contains(&net)) {
+        return;
+    }
+    if net.prefix_len() == 0 || exclusions.iter().any(|excluded| net.contains(excluded)) {
+        // A /0 is always split to preserve the host's original default.
+        for child in net
+            .subnets(net.prefix_len() + 1)
+            .expect("strictly narrower subnet")
+        {
+            include_except(child, exclusions, output);
         }
-        manager.clear().await?;
-        return Ok(());
-    };
-    let has_v6_ifconfig = push_opts.ifconfig_ipv6.is_some();
-    let mut desired: Vec<IpNet> = push_opts
-        .routes
-        .iter()
-        .filter_map(|r| route_for_apply(r, has_v6_ifconfig))
-        .collect();
+    } else {
+        output.push(net);
+    }
+}
 
-    if let Some(rg) = push_opts.redirect_gateway {
-        let extra = route::redirect_gateway_routes(rg);
-        if !extra.is_empty() {
-            info!(
-                full_tunnel_v4 = rg.covers_ipv4(),
-                full_tunnel_v6 = rg.covers_ipv6(),
-                added = extra.len(),
-                "redirect-gateway: appending def1 split-route override"
-            );
-            desired.extend(extra);
+fn profile_net(route: &azvpn_profile::Route) -> Result<IpNet> {
+    IpNet::new(route.destination, route.mask)
+        .map(|net| net.trunc())
+        .map_err(|e| {
+            crate::Error::Other(format!(
+                "invalid profile route {}/{}: {e}",
+                route.destination, route.mask
+            ))
+        })
+}
+
+async fn apply_routes(
+    manager: &mut RouteManager,
+    profile: &VpnProfile,
+    push_opts: &PushOptions,
+    peer: Option<IpAddr>,
+) -> Result<()> {
+    let mut includes = Vec::new();
+    let mut exclusions = Vec::new();
+    if let Some(config) = &profile.clientconfig {
+        if let Some(list) = &config.includeroutes {
+            for entry in &list.routes {
+                includes.push((profile_net(entry)?, None));
+            }
+        }
+        if let Some(list) = &config.excluderoutes {
+            for entry in &list.routes {
+                exclusions.push(profile_net(entry)?);
+            }
         }
     }
+    let has_v6 = push_opts.ifconfig_ipv6.is_some();
+    includes.extend(
+        push_opts
+            .routes
+            .iter()
+            .filter_map(|r| route_for_apply(r, has_v6).map(|net| (net, r.gateway))),
+    );
+    if let Some(redirect) = push_opts.redirect_gateway {
+        includes.extend(
+            route::redirect_gateway_routes(redirect)
+                .into_iter()
+                .map(|net| (net, None)),
+        );
+    }
+    if let Some(ip) = peer {
+        exclusions.push(ip.into());
+    } else if includes.iter().any(|(net, _)| net.prefix_len() <= 1) {
+        return Err(crate::Error::Other(
+            "missing connected peer address for default routing".into(),
+        ));
+    }
 
+    // Subtracting exclusions can split a broad route into the same prefix as a
+    // more specific route. Preserve the latter's next hop in that case.
+    includes.sort_by_key(|(net, gateway)| (net.prefix_len(), gateway.is_some()));
+    let mut desired = HashMap::new();
+    for (net, gateway) in includes {
+        let mut prefixes = Vec::new();
+        include_except(net, &exclusions, &mut prefixes);
+        for prefix in prefixes {
+            let via = gateway
+                .or_else(|| match prefix {
+                    IpNet::V4(_) => push_opts.route_gateway,
+                    IpNet::V6(_) => push_opts
+                        .ifconfig_ipv6
+                        .as_ref()
+                        .and_then(|cfg| cfg.remote.parse().ok()),
+                })
+                .filter(|via| via.is_ipv4() == prefix.addr().is_ipv4())
+                .ok_or_else(|| {
+                    crate::Error::Other(format!("missing tunnel gateway for {prefix}"))
+                })?;
+            desired.insert(prefix, via);
+        }
+    }
     // Windows's `CreateIpForwardEntry2` returns ERROR_NOT_FOUND (2)
     // for any route added without an explicit `InterfaceIndex` — the
     // kernel doesn't infer the iface from the gateway like Unix
@@ -87,7 +149,11 @@ async fn apply_routes(manager: &mut RouteManager, push_opts: &PushOptions) -> Re
     // openvpn just pushed and feed it into the apply. On Linux/macOS
     // the resolution is harmless (the kernel would have inferred the
     // same iface anyway) and makes the install deterministic.
-    let ifindex = if let Some(ref ifcfg) = push_opts.ifconfig {
+    let ifindex = if let Some(ifcfg) = push_opts
+        .ifconfig
+        .as_ref()
+        .or(push_opts.ifconfig_ipv6.as_ref())
+    {
         let idx = manager.resolve_local_ifindex(ifcfg.local).await;
         if idx.is_none() {
             tracing::warn!(
@@ -100,7 +166,7 @@ async fn apply_routes(manager: &mut RouteManager, push_opts: &PushOptions) -> Re
         None
     };
 
-    manager.apply(&desired, gateway, ifindex).await?;
+    manager.apply(&desired, ifindex).await?;
     Ok(())
 }
 
@@ -207,4 +273,22 @@ fn collect_dns_inputs<'p>(
     };
 
     (suffixes, dns_servers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_exclusions_leave_only_uncovered_prefixes() {
+        let mut included = Vec::new();
+        let net: IpNet = "192.0.2.0/24".parse().unwrap();
+        let exclusions =
+            ["192.0.2.0/26", "192.0.2.7/32", "192.0.2.128/25"].map(|cidr| cidr.parse().unwrap());
+        include_except(net, &exclusions, &mut included);
+        assert_eq!(included, ["192.0.2.64/26".parse::<IpNet>().unwrap()]);
+        included.clear();
+        include_except(net, &[net], &mut included);
+        assert_eq!(included, Vec::<IpNet>::new());
+    }
 }

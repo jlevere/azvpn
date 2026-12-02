@@ -1,0 +1,177 @@
+--- a/src/openvpn/cryptoapi.c
++++ b/src/openvpn/cryptoapi.c
+@@ -72,6 +72,7 @@
+     EVP_PKEY *pubkey;
+     DWORD key_spec;
+     BOOL free_crypt_prov;
++    HANDLE user_token;
+     int ref_count;
+ } CAPI_DATA;
+
+@@ -125,6 +126,8 @@
+     {
+         return;
+     }
++    if (cd->user_token)
++        CloseHandle(cd->user_token);
+     if (cd->free_crypt_prov && cd->crypt_prov)
+     {
+         if (cd->key_spec == CERT_NCRYPT_KEY_SPEC)
+@@ -342,6 +345,8 @@
+     return rv;
+ }
+
++#include "azvpn-windows-cert.h"
++
+ /** Sign hash in tbs using EC key in cd and NCryptSignHash */
+ static int
+ xkey_cng_ec_sign(CAPI_DATA *cd, unsigned char *sig, size_t *siglen, const unsigned char *tbs,
+@@ -439,7 +444,7 @@
+
+ /** Dispatch sign op to xkey_cng_<rsa/ec>_sign */
+ static int
+-xkey_cng_sign(void *handle, unsigned char *sig, size_t *siglen, const unsigned char *tbs,
++xkey_cng_sign_inner(void *handle, unsigned char *sig, size_t *siglen, const unsigned char *tbs,
+               size_t tbslen, XKEY_SIGALG sigalg)
+ {
+     dmsg(D_LOW, "In xkey_cng_sign");
+@@ -502,10 +507,23 @@
+  * Caller must free 'cert' and 'privkey' after use.
+  */
+ static int
+-Load_CryptoAPI_certificate(const char *cert_prop, X509 **cert, EVP_PKEY **privkey)
++xkey_cng_sign(void *handle, unsigned char *sig, size_t *siglen, const unsigned char *tbs,
++              size_t tbslen, XKEY_SIGALG sigalg)
++{
++    CAPI_DATA *cd = handle;
++    if (cd->user_token && !ImpersonateLoggedOnUser(cd->user_token))
++        return 0;
++    int result = xkey_cng_sign_inner(handle, sig, siglen, tbs, tbslen, sigalg);
++    azvpn_leave_user(cd->user_token);
++    return result;
++}
++
++static int
++Load_CryptoAPI_certificate(SSL_CTX *ssl, const char *cert_prop, X509 **cert, EVP_PKEY **privkey)
+ {
+
+     HCERTSTORE cs;
++    bool impersonated = false;
+     CAPI_DATA *cd = calloc(1, sizeof(*cd));
+     struct gc_arena gc = gc_new();
+
+@@ -514,32 +532,69 @@
+         msg(M_NONFATAL, "Error in cryptoapicert: out of memory");
+         goto err;
+     }
+-    /* search CURRENT_USER first, then LOCAL_MACHINE */
+-    cs = CertOpenStore((LPCSTR) CERT_STORE_PROV_SYSTEM, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER
+-                       |CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, L"MY");
+-    if (cs == NULL)
+-    {
+-        msg(M_NONFATAL|M_ERRNO, "Error in cryptoapicert: failed to open user certficate store");
+-        goto err;
+-    }
+-    cd->cert_context = find_certificate_in_store(cert_prop, cs);
+-    CertCloseStore(cs, 0);
+-    if (!cd->cert_context)
+-    {
+-        cs = CertOpenStore((LPCSTR) CERT_STORE_PROV_SYSTEM, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE
++    if (strcmp(cert_prop, "AZVPN-USER") == 0 || strcmp(cert_prop, "AZVPN-MACHINE") == 0)
++    {
++        bool user = strcmp(cert_prop, "AZVPN-USER") == 0;
++        if (user && !azvpn_enter_user(&cd->user_token))
++        {
++            msg(M_NONFATAL, "Could not open the signed-in certificate owner's session");
++            goto err;
++        }
++        impersonated = cd->user_token != NULL;
++        DWORD location = user ? CERT_SYSTEM_STORE_CURRENT_USER : CERT_SYSTEM_STORE_LOCAL_MACHINE;
++        const WCHAR *store_name = L"MY";
++        WCHAR path[256];
++        if (impersonated)
++        {
++            /* A service process may already have cached its own HKCU. */
++            if (swprintf(path, _countof(path), L"%ls\\MY", _wgetenv(L"AZVPN_CERT_CALLER_SID")) < 0)
++                goto err;
++            location = CERT_SYSTEM_STORE_USERS;
++            store_name = path;
++        }
++        cs = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
++                           location | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, store_name);
++        if (cs)
++        {
++            cd->cert_context = azvpn_find_identity(cs, ssl);
++            CertCloseStore(cs, 0);
++        }
++        if (!cd->cert_context)
++        {
++            msg(M_NONFATAL, "No unique matching client certificate in the selected Personal store");
++            goto err;
++        }
++    }
++    else
++    {
++        /* search CURRENT_USER first, then LOCAL_MACHINE */
++        cs = CertOpenStore((LPCSTR) CERT_STORE_PROV_SYSTEM, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER
+                            |CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, L"MY");
+         if (cs == NULL)
+         {
+-            msg(M_NONFATAL|M_ERRNO, "Error in cryptoapicert: failed to open machine certficate store");
++            msg(M_NONFATAL|M_ERRNO, "Error in cryptoapicert: failed to open user certficate store");
+             goto err;
+         }
+         cd->cert_context = find_certificate_in_store(cert_prop, cs);
+         CertCloseStore(cs, 0);
+-        if (cd->cert_context == NULL)
+-        {
+-            msg(M_NONFATAL, "Error in cryptoapicert: certificate matching <%s> not found", cert_prop);
+-            goto err;
+-        }
++        if (!cd->cert_context)
++        {
++            cs = CertOpenStore((LPCSTR) CERT_STORE_PROV_SYSTEM, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE
++                               |CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, L"MY");
++            if (cs == NULL)
++            {
++                msg(M_NONFATAL|M_ERRNO, "Error in cryptoapicert: failed to open machine certficate store");
++                goto err;
++            }
++            cd->cert_context = find_certificate_in_store(cert_prop, cs);
++            CertCloseStore(cs, 0);
++            if (cd->cert_context == NULL)
++            {
++                msg(M_NONFATAL, "Error in cryptoapicert: certificate matching <%s> not found", cert_prop);
++                goto err;
++            }
++        }
++
+     }
+
+     /* try to log the "name" of the selected certificate */
+@@ -576,12 +631,16 @@
+     EVP_PKEY *pkey = X509_get_pubkey(*cert);
+     cd->pubkey = pkey; /* will be freed with cd */
+
++    if (impersonated)
++        azvpn_leave_user(cd->user_token);
+     *privkey = xkey_load_generic_key(tls_libctx, cd, pkey,
+                                      xkey_cng_sign, (XKEY_PRIVKEY_FREE_fn *) CAPI_DATA_free);
+     gc_free(&gc);
+     return 1; /* do not free cd -- its kept by xkey provider */
+
+ err:
++    if (impersonated)
++        azvpn_leave_user(cd->user_token);
+     CAPI_DATA_free(cd);
+     gc_free(&gc);
+     return 0;
+@@ -594,7 +653,7 @@
+     EVP_PKEY *privkey = NULL;
+     int ret = 0;
+
+-    if (!Load_CryptoAPI_certificate(cert_prop, &cert, &privkey))
++    if (!Load_CryptoAPI_certificate(ssl_ctx, cert_prop, &cert, &privkey))
+     {
+         return ret;
+     }

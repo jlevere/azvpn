@@ -90,6 +90,14 @@ async fn acquire_access_token(
     if !matches!(profile.clientauth.auth_type, AuthType::Aad) {
         return Ok(None);
     }
+    if !profile
+        .clientauth
+        .aad
+        .as_ref()
+        .is_some_and(azvpn_profile::AadConfig::permits_saved_signin)
+    {
+        return Err("profile requires sign-in in the user session".into());
+    }
     let key = aad_cache_key(profile)
         .ok_or_else(|| "AAD profile missing <aad> config block".to_owned())?;
     let cache = DaemonTokenCache::for_profile(&key);

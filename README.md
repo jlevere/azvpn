@@ -33,10 +33,11 @@ deferred-work decisions.
 | Linux (x86_64) | shipped — AAD, systemd-resolved DNS (with `/etc/resolv.conf` fallback), daemon (systemd), reachability, `.deb` + `.rpm` |
 | Windows (x86_64) | shipped — AAD, NRPT split-horizon DNS, routing, daemon (SCM service), reachability, MSI installer |
 
-Authentication today is AAD device-code. Client-certificate auth
-(`AuthType::Certificate`) is parsed but not yet implemented; connect
-errors clearly when handed a cert-auth profile. See PLAN.md §3
-("Feature parity with the Microsoft client").
+AAD profiles support browser sign-in and device code. On Windows,
+`enabledevicesso` or `--auth device-sso` selects the signed-in work account.
+The bundled Windows OpenVPN also supports client certificates from the
+user or machine Personal store (`azvpn up --cert-store user|machine`).
+Client-certificate sign-in on macOS and Linux is still pending.
 
 ## Building
 

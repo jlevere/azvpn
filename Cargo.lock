@@ -302,6 +302,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "windows",
 ]
 
 [[package]]
@@ -322,6 +323,7 @@ dependencies = [
  "ipnet",
  "libc",
  "net-route",
+ "rtnetlink 0.18.1",
  "serde",
  "serde_json",
  "tempfile",

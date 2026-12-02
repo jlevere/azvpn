@@ -107,6 +107,7 @@
           }).overrideAttrs (old: {
             patches = (old.patches or []) ++ [
               ./patches/openvpn-increase-user-pass-len.patch
+              ./patches/openvpn-windows-personal-store.patch
             ];
             configureFlags = (old.configureFlags or []) ++ [
               "--disable-plugin-auth-pam"
@@ -148,11 +149,13 @@
             # then; the fix is upstream-style — provide the missing
             # `eventmsg.mc` and let openvpnserv build normally.
             postPatch = (old.postPatch or "") + ''
+              cp ${./patches/azvpn-windows-cert.h} src/openvpn/azvpn-windows-cert.h
               substituteInPlace src/Makefile.in \
                 --replace-fail \
                   "SUBDIRS = compat openvpn openvpnmsica openvpnserv plugins tapctl" \
                   "SUBDIRS = compat openvpn openvpnmsica plugins tapctl"
             '';
+            LIBS = "-lwtsapi32";
             CPPFLAGS = "-I${tap-windows-include}";
             # Upstream openvpn ships `meta.platforms = lib.platforms.unix`,
             # which makes nix refuse to evaluate a mingw32 build even

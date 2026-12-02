@@ -76,6 +76,7 @@ pub enum Event {
     State {
         state: VpnState,
         local_ip: Option<IpAddr>,
+        remote_ip: Option<IpAddr>,
     },
     Hold,
     /// `>PASSWORD:Need '<realm>' username/password` — openvpn is asking
@@ -128,7 +129,7 @@ pub enum Event {
 /// and tries the next line.
 pub(crate) fn parse_line(line: &str) -> Option<Event> {
     if let Some(rest) = line.strip_prefix(">STATE:") {
-        let mut parts = rest.splitn(5, ',');
+        let mut parts = rest.split(',');
         let _timestamp = parts.next();
         if let Some(state_str) = parts.next() {
             let _description = parts.next();
@@ -136,6 +137,7 @@ pub(crate) fn parse_line(line: &str) -> Option<Event> {
             return Some(Event::State {
                 state: VpnState::parse(state_str),
                 local_ip,
+                remote_ip: parts.next().and_then(|s| s.parse().ok()),
             });
         }
     }
@@ -269,7 +271,9 @@ mod tests {
         let line = ">STATE:1715600000,CONNECTED,SUCCESS,10.0.8.4,1.2.3.4,443,,";
         let event = parse_line(line).unwrap();
         match event {
-            Event::State { state, local_ip } => {
+            Event::State {
+                state, local_ip, ..
+            } => {
                 assert_eq!(state, VpnState::Connected);
                 assert_eq!(local_ip, Some("10.0.8.4".parse().unwrap()));
             }
@@ -282,7 +286,9 @@ mod tests {
         let line = ">STATE:1715600000,CONNECTING,,,,,,";
         let event = parse_line(line).unwrap();
         match event {
-            Event::State { state, local_ip } => {
+            Event::State {
+                state, local_ip, ..
+            } => {
                 assert_eq!(state, VpnState::Connecting);
                 assert!(local_ip.is_none());
             }
