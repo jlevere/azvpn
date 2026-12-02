@@ -2,7 +2,7 @@
 
 A command-line client for Azure point-to-site VPNs on macOS, Linux, and Windows. Connect to an Azure VPN Gateway or Virtual WAN OpenVPN endpoint, sign in with Microsoft Entra ID from a desktop or headless shell, and use private DNS names from your applications.
 
-![azvpn connects to vpn.example.com, shows the tunnel status, then disconnects.](docs/cli-demo.gif)
+![azvpn on macOS reporting its version, the current connection state, and a localhost DNS lookup.](docs/cli-demo.gif)
 
 ## Install
 
