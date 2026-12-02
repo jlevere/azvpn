@@ -444,12 +444,12 @@ async fn drive_tunnel(
                 };
                 let configure = matches!(&event, Event::PushReply(_) | Event::State { state: VpnState::Connected, .. });
                 match event {
-                    Event::State { state, local_ip } => {
+                    Event::State { state, local_ip, remote_ip } => {
                         if state == VpnState::Connected {
                             if let (Some(watcher), Some(ip)) = (netmon.as_mut(), local_ip) {
                                 watcher.set_self_ips([ip]);
                             }
-                            connected_state = Some(ConnectionStatus::Ready { local_ip });
+                            connected_state = Some((ConnectionStatus::Ready { local_ip }, remote_ip));
                             updates.status.send_replace(ConnectionStatus::Configuring);
                             // The kernel may have reassigned old routes when the tun reopened.
                             if let Err(e) = route_manager.clear().await {
@@ -567,9 +567,9 @@ async fn drive_tunnel(
                         traffic.record(rx, tx, &updates.metrics);
                     }
                 }
-                if configure && let (Some(state), Some(options)) = (&connected_state, &push_opts) {
+                if configure && let (Some((state, peer)), Some(options)) = (&connected_state, &push_opts) {
                     updates.status.send_replace(ConnectionStatus::Configuring);
-                    if let Err(e) = apply::tunnel_state(dns_manager.as_mut(), &mut route_manager, profile, options, &updates.metrics).await {
+                    if let Err(e) = apply::tunnel_state(dns_manager.as_mut(), &mut route_manager, profile, options, *peer, &updates.metrics).await {
                         record_error(&e.to_string());
                         break AttemptOutcome::Fatal(e);
                     }

@@ -322,6 +322,7 @@ dependencies = [
  "ipnet",
  "libc",
  "net-route",
+ "rtnetlink 0.18.1",
  "serde",
  "serde_json",
  "tempfile",

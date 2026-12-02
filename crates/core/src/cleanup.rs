@@ -14,8 +14,7 @@
 //! [`run_at_startup`] which:
 //!
 //! 1. Reads the manifest if present, attempts to delete every route
-//!    listed (matched by destination — gateway is recorded for
-//!    diagnostics).
+//!    listed using its destination, gateway and recorded interface.
 //! 2. Removes the daemon's well-known DNS supplemental key on macOS
 //!    (idempotent, runs whether the manifest exists or not so a
 //!    process killed before its first write still gets caught).
@@ -30,8 +29,8 @@ use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use crate::route::Handle;
 use ipnet::IpNet;
-use net_route::{Handle, Route};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -58,6 +57,8 @@ pub struct Manifest {
 pub struct RouteEntry {
     pub destination: IpNet,
     pub gateway: IpAddr,
+    #[serde(default)]
+    pub ifindex: Option<u32>,
 }
 
 impl Manifest {
@@ -147,8 +148,7 @@ async fn clear_routes(routes: &[RouteEntry]) {
         }
     };
     for entry in routes {
-        let route = Route::new(entry.destination.network(), entry.destination.prefix_len())
-            .with_gateway(entry.gateway);
+        let route = crate::route::build_route(&entry.destination, entry.gateway, entry.ifindex);
         match handle.delete(&route).await {
             Ok(()) => info!(dest = %entry.destination, "orphan route deleted"),
             Err(e) if crate::route::is_not_found(&e) => {
@@ -209,10 +209,12 @@ mod tests {
                 RouteEntry {
                     destination: "10.0.0.0/24".parse().unwrap(),
                     gateway: "10.0.249.1".parse().unwrap(),
+                    ifindex: Some(42),
                 },
                 RouteEntry {
                     destination: "fd00::/64".parse().unwrap(),
                     gateway: "fe80::1".parse().unwrap(),
+                    ifindex: None,
                 },
             ],
         };

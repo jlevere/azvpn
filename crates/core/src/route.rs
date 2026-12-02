@@ -24,7 +24,13 @@ use std::net::IpAddr;
 
 use azvpn_openvpn::PushedRoute;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use net_route::{Handle, Route};
+use net_route::Route;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::Handle;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use net_route::Handle;
 use tracing::{debug, info, warn};
 
 #[derive(Debug, thiserror::Error)]
@@ -96,76 +102,6 @@ pub fn redirect_gateway_routes(rg: azvpn_openvpn::RedirectGateway) -> Vec<IpNet>
         ));
     }
     routes
-}
-
-/// Convert a `net_route::Route` into the CIDR view used everywhere else.
-/// Returns `None` for invalid (family, prefix) pairings — protects the
-/// overlap check from kernel routes the prefix-range invariants wouldn't
-/// accept; treats them as "not interesting" rather than aborting.
-fn route_to_ipnet(r: &Route) -> Option<IpNet> {
-    match r.destination {
-        IpAddr::V4(a) => Ipv4Net::new(a, r.prefix).ok().map(IpNet::V4),
-        IpAddr::V6(a) => Ipv6Net::new(a, r.prefix).ok().map(IpNet::V6),
-    }
-}
-
-/// Walk currently-installed kernel routes and warn (don't block) for
-/// each pushed CIDR that exactly matches an existing non-tunnel route.
-/// Same-prefix collisions are the only case where the kernel silently
-/// prefers the wrong path — wider/narrower kernel routes resolve
-/// correctly via longest-prefix-match and don't need a warning.
-async fn warn_on_lan_overlap(handle: &Handle, desired: &[IpNet], our_gateway: IpAddr) {
-    let kernel_routes = match handle.list().await {
-        Ok(r) => r,
-        Err(e) => {
-            debug!(error = %e, "couldn't enumerate kernel routes for overlap check");
-            return;
-        }
-    };
-    for pushed in desired {
-        for kr in &kernel_routes {
-            if kr.gateway == Some(our_gateway) {
-                continue;
-            }
-            let Some(kernel_cidr) = route_to_ipnet(kr) else {
-                continue;
-            };
-            if kernel_cidr == *pushed {
-                warn!(
-                    pushed = %pushed,
-                    kernel_dest = %kernel_cidr,
-                    kernel_via = ?kr.gateway,
-                    kernel_ifindex = ?kr.ifindex,
-                    "pushed route conflicts with an existing local route at \
-                     the same prefix length — kernel will route this CIDR \
-                     through the local entry, not the tunnel"
-                );
-            }
-        }
-    }
-}
-
-/// Pick the gateway to use when *deleting* a route from the live set.
-///
-/// Has to be the gateway the route was added with, not the gateway from
-/// the latest `PUSH_REPLY`. Windows's `DeleteIpForwardEntry2` matches
-/// on `(DestinationPrefix, NextHop, InterfaceLuid)` — wrong `NextHop`
-/// → ERROR_NOT_FOUND → swallowed → the stale entry stays in the
-/// kernel and the subsequent add appends a second one. Azure flips
-/// `route-gateway` between reconnects on its /25 P2S subnets
-/// (10.0.249.1 ↔ 10.0.249.129), so this path is hot, not a corner.
-///
-/// `fallback_gateway` is what the caller falls back to if the lookup
-/// somehow misses (shouldn't happen — every entry in `to_remove`
-/// originated in `installed`); preserving callsite ergonomics over a
-/// `Result` for what is effectively an invariant.
-#[must_use]
-fn installed_gateway_for_delete(
-    installed: &HashMap<IpNet, IpAddr>,
-    net: &IpNet,
-    fallback_gateway: IpAddr,
-) -> IpAddr {
-    installed.get(net).copied().unwrap_or(fallback_gateway)
 }
 
 /// Compute the (`to_add`, `to_remove`) split between `current` and `desired`
@@ -292,11 +228,18 @@ impl RouteManager {
     /// daemon can find and tear down the routes its predecessor left
     /// behind. Cheap clone — the inner map is small (handful to a few
     /// dozen entries) and only grabbed at the apply/clear boundaries.
-    pub fn installed_routes(&self) -> Vec<(IpNet, IpAddr)> {
-        self.installed.iter().map(|(net, gw)| (*net, *gw)).collect()
+    pub(crate) fn installed_routes(&self) -> Vec<crate::cleanup::RouteEntry> {
+        self.installed
+            .iter()
+            .map(|(&destination, &gateway)| crate::cleanup::RouteEntry {
+                destination,
+                gateway,
+                ifindex: self.installed_ifindex,
+            })
+            .collect()
     }
 
-    /// Replace the live route set with `desired`, all going via `gateway`.
+    /// Replace the live routes with the specified destination-to-gateway map.
     /// Computes the diff against currently-installed routes, deletes
     /// removed entries, adds new ones — first call from an empty state
     /// adds everything, subsequent calls only touch what changed.
@@ -309,29 +252,16 @@ impl RouteManager {
     /// — works on Linux / macOS, fails on Windows.
     pub async fn apply(
         &mut self,
-        desired: &[IpNet],
-        gateway: IpAddr,
+        desired: &HashMap<IpNet, IpAddr>,
         ifindex: Option<u32>,
     ) -> Result<(), Error> {
-        // Warn on any pushed CIDR that already exists in the kernel
-        // via a non-tunnel route — the kernel's longest-prefix-match
-        // will resolve same-length CIDRs in favor of the existing
-        // entry (link routes are protocol=kernel, ours are
-        // protocol=static, kernel wins the tiebreak). Common failure
-        // mode: the VPN profile pushes a /24 that overlaps the host's
-        // existing LAN CIDR; the LAN link route silently wins, and the
-        // only diagnostic is "tunnel up but nothing reachable through
-        // it." Best-effort — a failure to enumerate kernel routes
-        // shouldn't block apply.
-        warn_on_lan_overlap(&self.handle, desired, gateway).await;
-
-        let desired_map: HashMap<IpNet, IpAddr> =
-            desired.iter().map(|net| (*net, gateway)).collect();
-        let (to_add, to_remove) = diff(&self.installed, &desired_map);
-
+        if self.installed_ifindex != ifindex {
+            self.clear().await?;
+        }
+        let (to_add, to_remove) = diff(&self.installed, desired);
         let delete_ifindex = self.installed_ifindex;
         for net in &to_remove {
-            let installed_gateway = installed_gateway_for_delete(&self.installed, net, gateway);
+            let installed_gateway = self.installed[net];
             let route = build_route(net, installed_gateway, delete_ifindex);
             match self.handle.delete(&route).await {
                 Ok(()) => {
@@ -352,8 +282,24 @@ impl RouteManager {
         }
 
         self.installed_ifindex = ifindex;
+        let existing = if to_add.is_empty() {
+            Vec::new()
+        } else {
+            self.handle.list().await.map_err(Error::Handle)?
+        };
         for net in &to_add {
+            let gateway = desired[net];
             let route = build_route(net, gateway, ifindex);
+            if existing.iter().any(|entry| same_route(&route, entry)) {
+                debug!(dest = %net, "reusing existing route without taking ownership");
+                continue;
+            }
+            if existing
+                .iter()
+                .any(|entry| entry.destination == net.network() && entry.prefix == net.prefix_len())
+            {
+                warn!(dest = %net, "tunnel prefix overlaps an existing route");
+            }
             match self.handle.add(&route).await {
                 Ok(()) => {
                     debug!(dest = %net, %gateway, ?ifindex, "route added");
@@ -380,7 +326,6 @@ impl RouteManager {
             installed = self.installed.len(),
             added = to_add.len(),
             removed = to_remove.len(),
-            %gateway,
             ?ifindex,
             "route apply complete"
         );
@@ -404,6 +349,10 @@ impl RouteManager {
 }
 
 fn same_route(wanted: &Route, actual: &Route) -> bool {
+    #[cfg(target_os = "linux")]
+    if wanted.table != actual.table {
+        return false;
+    }
     wanted.destination == actual.destination
         && wanted.prefix == actual.prefix
         && wanted
@@ -437,8 +386,14 @@ fn same_route(wanted: &Route, actual: &Route) -> bool {
 /// the route deterministic if the iface lookup ever races. Windows
 /// requires `InterfaceIndex` either way; the gateway is also
 /// accepted.
-fn build_route(net: &IpNet, gateway: IpAddr, ifindex: Option<u32>) -> Route {
+pub(crate) fn build_route(net: &IpNet, gateway: IpAddr, ifindex: Option<u32>) -> Route {
     let mut route = Route::new(net.network(), net.prefix_len());
+    // Linux assigns this metric when adding an IPv6 route without one.
+    // Use the same explicit metric for installation and removal.
+    #[cfg(target_os = "linux")]
+    if net.addr().is_ipv6() {
+        route = route.with_metric(1024);
+    }
     #[cfg(target_os = "macos")]
     if ifindex.is_none() {
         route = route.with_gateway(gateway);
@@ -655,34 +610,5 @@ mod tests {
         let r = build_route(&net("10.0.0.0/24"), gw("10.0.8.1"), Some(7));
         assert_eq!(r.gateway, Some(gw("10.0.8.1")));
         assert_eq!(r.ifindex, Some(7));
-    }
-
-    /// Regression: `apply` must delete each `to_remove` route with the
-    /// gateway it was installed with, not the new gateway from the
-    /// current `PUSH_REPLY`. Pins the production helper directly so
-    /// inlining or rewriting the call in `apply()` to use the new
-    /// `gateway` argument fails this test.
-    #[test]
-    fn installed_gateway_for_delete_prefers_installed_over_new() {
-        let mut installed: HashMap<IpNet, IpAddr> = HashMap::new();
-        installed.insert(net("10.0.0.0/24"), gw("10.0.249.1"));
-        let new_gateway = gw("10.0.249.129");
-
-        assert_eq!(
-            installed_gateway_for_delete(&installed, &net("10.0.0.0/24"), new_gateway),
-            gw("10.0.249.1"),
-            "must return the installed gateway, not the new one"
-        );
-    }
-
-    #[test]
-    fn installed_gateway_for_delete_falls_back_when_missing() {
-        let installed: HashMap<IpNet, IpAddr> = HashMap::new();
-        let new_gateway = gw("10.0.249.129");
-        assert_eq!(
-            installed_gateway_for_delete(&installed, &net("10.0.0.0/24"), new_gateway),
-            new_gateway,
-            "missing entry falls back to the caller-supplied gateway"
-        );
     }
 }
