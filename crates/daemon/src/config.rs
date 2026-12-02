@@ -38,10 +38,7 @@ impl Config {
     ///   into debugging. Refuse to start without an explicit path.
     pub fn from_env() -> Result<Self, String> {
         #[cfg(unix)]
-        let socket_path = std::env::var_os("AZVPND_SOCKET").map_or_else(
-            || PathBuf::from("/var/run/azvpn/azvpnd.sock"),
-            PathBuf::from,
-        );
+        let socket_path = azvpn_ipc::transport::socket_path();
         #[cfg(unix)]
         let socket_group =
             std::env::var("AZVPND_GROUP").unwrap_or_else(|_| default_socket_group().into());

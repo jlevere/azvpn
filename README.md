@@ -193,13 +193,14 @@ Workspace layout:
 
 ```
 crates/
-  cli/             # clap, presentation, daemon-client wiring (no orchestration)
+  cli/             # clap, sign-in, command dispatch and presentation
+  client/          # async daemon client for the CLI and other Rust applications
   core/            # connect/disconnect lifecycle, retry/backoff, route + DNS apply,
                    # reachability, cleanup-on-crash manifest, validation
   auth/            # AAD device-code, refresh-token grant, Graph/ARM helpers
   profile/         # Azure VPN profile XML parser
   openvpn/         # openvpn child process + management-interface client
-  ipc/             # tarpc service definition shared between azvpn and azvpnd
+  ipc/             # tarpc service definition shared between azvpn-client and azvpnd
   daemon/          # azvpnd binary (launchd / systemd / SCM service)
   tunnel-darwin/   # /etc/resolver/ split-horizon DNS (man 5 resolver)
   tunnel-linux/    # systemd-resolved DNS + /etc/resolv.conf fallback

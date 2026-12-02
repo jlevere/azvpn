@@ -256,8 +256,8 @@ version = "0.2.3"
 dependencies = [
  "anyhow",
  "azvpn-auth",
+ "azvpn-client",
  "azvpn-core",
- "azvpn-ipc",
  "azvpn-profile",
  "base64 0.23.1",
  "clap",
@@ -272,7 +272,6 @@ dependencies = [
  "serde",
  "serde_json",
  "shadow-rs",
- "tarpc",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -303,6 +302,17 @@ dependencies = [
  "tracing",
  "url",
  "windows",
+]
+
+[[package]]
+name = "azvpn-client"
+version = "0.2.3"
+dependencies = [
+ "azvpn-ipc",
+ "futures",
+ "tarpc",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

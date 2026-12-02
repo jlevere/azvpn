@@ -181,14 +181,14 @@ pub(super) fn other(msg: impl Into<String>) -> Error {
 /// reporting success. Best-effort — if the daemon never comes up we
 /// let the user's next CLI call surface a real error.
 ///
-/// Uses [`crate::daemon_client::socket_path`] so an `AZVPND_SOCKET`
+/// Uses [`azvpn_client::socket_path`] so an `AZVPND_SOCKET`
 /// override applies symmetrically to the install probe and to every
 /// subsequent CLI call.
 #[cfg(unix)]
 pub(super) async fn wait_for_daemon_socket() {
     const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    let socket = crate::daemon_client::socket_path();
+    let socket = azvpn_client::socket_path();
     let deadline = std::time::Instant::now() + TIMEOUT;
     while std::time::Instant::now() < deadline {
         if tokio::net::UnixStream::connect(&socket).await.is_ok() {

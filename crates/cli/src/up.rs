@@ -14,11 +14,10 @@
 //! `--ephemeral` skips the persist step for CI / one-shot use.
 
 use azvpn_auth::ExposeSecret;
-use azvpn_ipc::UpRequest;
+use azvpn_client::{Client, UpRequest};
 
 use crate::Result;
 use crate::auth_flow::{self, SessionStrategy};
-use crate::daemon_client::{connect_to_daemon, connection_context};
 
 pub use crate::auth_flow::AuthMode;
 
@@ -64,7 +63,7 @@ pub async fn run(
     )
     .await?;
 
-    let client = connect_to_daemon().await?;
+    let client = Client::connect().await?;
 
     let req = UpRequest {
         profile_label: resolved.label,
@@ -84,7 +83,7 @@ pub async fn run(
     } else {
         eprintln!("requesting connection from daemon...");
     }
-    client.up(connection_context(), req).await??;
+    client.up(req).await?;
 
     // Set-and-forget: daemon owns the tunnel now, CLI exits. Same
     // shape as `tailscale up` / `mullvad connect` — the user told

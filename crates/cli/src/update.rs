@@ -47,11 +47,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use azvpn_client::{Client, Error as ClientError};
 use azvpn_core::Error as CoreError;
-use tarpc::context;
 use tokio::time::sleep;
 
-use crate::daemon_client::connect_to_daemon;
 use crate::{Error, Result};
 
 /// Ad-hoc error wrapper — same pattern install_daemon uses. The CLI's
@@ -140,22 +139,22 @@ pub async fn run(force: bool) -> Result<()> {
 /// has already paid for the connect + wire handshake, and a second
 /// connect would double the user-visible startup time for no gain.
 async fn pre_flight_and_snapshot(force: bool) -> Result<Option<String>> {
-    let client = match connect_to_daemon().await {
+    let client = match Client::connect().await {
         Ok(c) => c,
         // Daemon not running is fine for update — we'll let the
         // package manager run and the post-install hook (or the user's
         // next `install-daemon`) get the daemon up.
-        Err(crate::Error::DaemonNotRunning { .. }) => return Ok(None),
-        Err(e) => return Err(e),
+        Err(ClientError::Unavailable { .. }) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
-    let report = client.status(context::current()).await??;
+    let report = client.status().await?;
     if report.is_some() && !force {
         return Err(other(
             "tunnel is currently up — refusing to upgrade and drop your connection. \
              Run `azvpn down` first, or pass `--force` to upgrade anyway.",
         ));
     }
-    let version = client.version(context::current()).await?;
+    let version = client.version().await?;
     Ok(Some(version))
 }
 
@@ -276,8 +275,8 @@ async fn wait_for_new_daemon(snapshot: Option<String>) -> Result<()> {
 /// when nothing useful happened (daemon socket still missing —
 /// expected during the restart gap).
 async fn probe_once() -> Option<ProbeOutcome> {
-    match connect_to_daemon().await {
-        Ok(client) => match client.version(context::current()).await {
+    match Client::connect().await {
+        Ok(client) => match client.version().await {
             Ok(v) => Some(ProbeOutcome {
                 version: Some(v),
                 note: "ok".to_owned(),
@@ -292,10 +291,15 @@ async fn probe_once() -> Option<ProbeOutcome> {
         // Wire mismatch is informative — the daemon IS up, it just
         // disagrees with us on the wire shape. That's the "upgrade
         // succeeded but the user's running an old CLI" signal.
-        Err(crate::Error::DaemonStale { reason }) => Some(ProbeOutcome {
+        Err(err @ ClientError::IncompatibleVersion { .. }) => Some(ProbeOutcome {
             version: None,
-            note: reason,
+            note: err.to_string(),
             wire_mismatch: true,
+        }),
+        Err(err @ ClientError::Handshake(_)) => Some(ProbeOutcome {
+            version: None,
+            note: err.to_string(),
+            wire_mismatch: false,
         }),
         Err(_) => None,
     }

@@ -3,16 +3,13 @@
 //! reconnect. `--ephemeral` skips the persist step — useful for
 //! "power-cycle the tunnel for debugging without clearing my intent."
 
-use azvpn_ipc::{DisconnectOutcome, DownRequest};
+use azvpn_client::{Client, DisconnectOutcome, DownRequest};
 
 use crate::Result;
-use crate::daemon_client::{connect_to_daemon, connection_context};
 
 pub async fn run(ephemeral: bool) -> Result<()> {
-    let client = connect_to_daemon().await?;
-    let outcome = client
-        .down(connection_context(), DownRequest { ephemeral })
-        .await??;
+    let client = Client::connect().await?;
+    let outcome = client.down(DownRequest { ephemeral }).await?;
     match outcome {
         DisconnectOutcome::NotConnected => eprintln!("not connected"),
         DisconnectOutcome::Disconnected => eprintln!("disconnected"),
