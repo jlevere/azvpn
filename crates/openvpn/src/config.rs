@@ -134,12 +134,10 @@ impl<'a> ConfigBuilder<'a> {
         writeln!(config, "resolv-retry infinite").unwrap();
         writeln!(config, "nobind").unwrap();
         writeln!(config, "remote-cert-tls server").unwrap();
-        // openvpn accepts only one `verify-x509-name` directive — we
-        // pin the primary CN. If failover triggers to a secondary
-        // with a different CN, the TLS check will reject it and the
-        // user sees a clear validation error. Most Azure HA pairs
-        // share a wildcard cert so this is usually a non-issue.
-        writeln!(config, "verify-x509-name {} name", primary.fqdn).unwrap();
+        // OpenVPN applies one exact leaf CN pin to every remote in the profile.
+        let azure_cn = azure_gateway_common_name(&primary.fqdn);
+        let expected_cn = azure_cn.as_deref().unwrap_or(&primary.fqdn);
+        writeln!(config, "verify-x509-name {expected_cn} name").unwrap();
         writeln!(config, "auth SHA256").unwrap();
         writeln!(config, "cipher AES-256-GCM").unwrap();
         writeln!(config, "persist-key").unwrap();
@@ -231,11 +229,81 @@ impl ConfigBuilder<'_> {
     }
 }
 
+/// Public Azure P2S uses an instance-specific routing hostname and a
+/// gateway-specific certificate. Only translate the documented routing shape.
+fn azure_gateway_common_name(fqdn: &str) -> Option<String> {
+    const DOMAIN: &str = "vpn.azure.com";
+    let fqdn = fqdn.strip_suffix('.').unwrap_or(fqdn);
+    let (label, domain) = fqdn.split_once('.')?;
+    if label.len() > 63 || !domain.eq_ignore_ascii_case(DOMAIN) {
+        return None;
+    }
+    let label = label.to_ascii_lowercase();
+    let (guid, instance) = label.strip_prefix("azuregateway-")?.rsplit_once('-')?;
+    if guid.len() != 36
+        || instance.is_empty()
+        || !instance.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let gateway = uuid::Uuid::try_parse(guid).ok()?;
+    Some(format!("{gateway}.{DOMAIN}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use azvpn_profile::VpnProfile;
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn gateway_identity_is_pinned_independently_of_the_routing_instance() {
+        let gateway = "01234567-89ab-cdef-0123-456789abcdef";
+        let other = "01234567-89ab-cdef-0123-456789abcdee";
+        let remote = format!("azuregateway-{gateway}-0123456789ab.vpn.azure.com");
+        let xml = format!(
+            "<AzVpnProfile><serverlist><ServerEntry><fqdn>{remote}</fqdn></ServerEntry></serverlist><clientauth><type>cert</type></clientauth></AzVpnProfile>"
+        );
+        let profile = VpnProfile::from_xml(&xml).unwrap();
+        let config = ConfigBuilder::new(&profile, "127.0.0.1:7505".parse().unwrap()).build();
+        assert!(
+            config
+                .lines()
+                .any(|line| line == format!("remote {remote} 443"))
+        );
+        let pins: Vec<_> = config
+            .lines()
+            .filter(|line| line.starts_with("verify-x509-name "))
+            .collect();
+        assert_eq!(
+            pins,
+            [format!("verify-x509-name {gateway}.vpn.azure.com name")]
+        );
+        assert_eq!(
+            azure_gateway_common_name(&remote.replace(gateway, other)),
+            Some(format!("{other}.vpn.azure.com"))
+        );
+        assert_eq!(
+            azure_gateway_common_name(&format!("{}.", remote.to_ascii_uppercase())),
+            Some(format!("{gateway}.vpn.azure.com"))
+        );
+    }
+
+    #[test]
+    fn unrecognized_routing_names_keep_the_exact_profile_hostname() {
+        let guid = "01234567-89ab-cdef-0123-456789abcdef";
+        for host in [
+            format!("azuregateway-{guid}-abc.vpn.azure.com.example.net"),
+            format!("azuregateway-{guid}-abc.extra.vpn.azure.com"),
+            format!("azuregateway-{guid}-.vpn.azure.com"),
+            format!("azuregateway-{guid}.vpn.azure.com"),
+            format!("azuregateway-{guid}-bad!.vpn.azure.com"),
+            "azuregateway-0123456789ab-cdef-0123-456789abcdef-abc.vpn.azure.com".into(),
+            "custom.example.net".into(),
+        ] {
+            assert_eq!(azure_gateway_common_name(&host), None, "{host}");
+        }
+    }
 
     #[test]
     fn no_routes_section_when_clientconfig_empty() {
