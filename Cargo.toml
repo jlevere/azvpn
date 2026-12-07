@@ -130,7 +130,7 @@ if-addrs = "0.13"
 # Windows packagers handle restart in the install transaction so this
 # isn't needed there — the dep is target-gated to macOS in
 # `crates/daemon/Cargo.toml`.
-notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
 
 # ─── Windows-only deps (workspace pins; consumed via per-crate
 # `[target.'cfg(target_os = "windows")']` blocks) ────────────────
