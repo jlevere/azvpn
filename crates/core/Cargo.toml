@@ -37,7 +37,7 @@ azvpn-tunnel-darwin = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 azvpn-tunnel-linux = { workspace = true }
-rtnetlink = "0.18.1"
+rtnetlink = "0.20.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 azvpn-tunnel-windows = { workspace = true }
