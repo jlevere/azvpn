@@ -252,7 +252,7 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
 name = "azvpn"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "azvpn-auth",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "azvpn-auth"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "azvpn-profile",
  "base64 0.23.1",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "azvpn-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "azvpn-ipc",
  "futures",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "azvpn-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "azvpn-auth",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "azvpn-daemon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "azvpn-auth",
  "azvpn-core",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "azvpn-ipc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "azvpn-openvpn",
  "azvpn-profile",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "azvpn-openvpn"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "azvpn-profile",
  "futures",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "azvpn-profile"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "quick-xml",
  "serde",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "azvpn-tunnel-darwin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "core-foundation 0.10.1",
  "hickory-proto",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "azvpn-tunnel-linux"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "futures",
  "if-addrs 0.13.4",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "azvpn-tunnel-windows"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
