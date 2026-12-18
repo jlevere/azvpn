@@ -3,7 +3,7 @@
 //! Previously we let openvpn install pushed routes itself, which on
 //! macOS / Linux means shelling out to `route(8)` / `ip(8)` per route.
 //! Switching openvpn to `--route-noexec` and installing them here via
-//! the `net-route` crate eliminates 20-ish fork+execs per connect and
+//! native routing APIs eliminates 20-ish fork+execs per connect and
 //! mirrors Mullvad's "Rust owns the network state" pattern.
 //!
 //! [`RouteManager::apply`] is **set-replace** semantics: pass the
@@ -29,7 +29,11 @@ use net_route::Route;
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::Handle;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::Handle;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) use net_route::Handle;
 use tracing::{debug, info, warn};
 
@@ -149,9 +153,7 @@ pub(crate) fn is_not_found(e: &std::io::Error) -> bool {
         || e.raw_os_error() == Some(2)
 }
 
-/// Owns the set of routes we've installed for the live tunnel. Holds an
-/// open `net_route::Handle` so successive `apply` / `clear` calls reuse
-/// the same kernel session.
+/// Owns the set of routes we've installed for the live tunnel.
 pub struct RouteManager {
     handle: Handle,
     installed: HashMap<IpNet, IpAddr>,
@@ -366,20 +368,8 @@ fn same_route(wanted: &Route, actual: &Route) -> bool {
 /// Build a `Route` for the given CIDR + gateway, attaching `ifindex`
 /// when known. Keeps the `with_ifindex` branching out of the hot loops.
 ///
-/// On macOS we deliberately drop the gateway when we have an ifindex.
-/// The `PF_ROUTE` message format puts one sockaddr in each `rtm_addrs`
-/// slot; `net_route`'s macOS backend serializes both the IPv4 gateway
-/// and an `AF_LINK` sockaddr when both are passed, but the message
-/// header only declares three slots (`RTA_DST | RTA_GATEWAY |
-/// RTA_NETMASK`). The kernel then reads the `AF_LINK` at the
-/// `RTAX_NETMASK` position — junk netmask, and the route either gets
-/// silently dropped or installed with a garbage mask. The interface
-/// form (no gateway, `AF_LINK` consumed at the `RTAX_GATEWAY` slot) is
-/// exactly what `route add -net <cidr> -interface utun<N>` produces,
-/// and it's also what openvpn itself uses on macOS for its own local
-/// tun /25. Azure always pushes `route-gateway` = the tunnel peer
-/// (only reachable through the very iface we're installing the route
-/// on), so the gateway is redundant information for the kernel anyway.
+/// On macOS use the tunnel interface as the AF_LINK gateway when
+/// available. Otherwise send the IP next hop.
 ///
 /// Linux uses separate netlink attributes (`RTA_GATEWAY` + `RTA_OIF`)
 /// so passing both is harmless and we keep the gateway form to keep
@@ -582,11 +572,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn build_route_macos_with_ifindex_drops_gateway() {
-        // On macOS, sending both gateway + ifindex through net_route
-        // makes the AF_LINK sockaddr land at the RTAX_NETMASK position
-        // and the route gets silently mis-installed. When we have an
-        // ifindex, the gateway must be omitted so the AF_LINK occupies
-        // the RTAX_GATEWAY slot.
         let r = build_route(&net("10.0.0.0/24"), gw("10.0.8.1"), Some(7));
         assert_eq!(r.gateway, None);
         assert_eq!(r.ifindex, Some(7));
