@@ -226,3 +226,45 @@ impl Token {
         self.expires_at < SystemTime::now()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabling_browser_sso_preserves_the_same_cache_key_for_cli_and_daemon() {
+        let aad = azvpn_profile::AadConfig {
+            issuer: "https://issuer.invalid/".into(),
+            tenant: "https://login.invalid/tenant/".into(),
+            audience: "vpn".into(),
+            cachesigninuser: Some(true),
+            disable_sso: Some(true),
+            enablegrouptoken: None,
+            enabledevicesso: None,
+            applicationid: None,
+        };
+        let config = AadConfig::from(&aad);
+        let mut profile = azvpn_profile::VpnProfile {
+            any: None,
+            version: None,
+            name: None,
+            secondary_profile_name: None,
+            highavailability: None,
+            serverlist: azvpn_profile::ServerList { entries: vec![] },
+            clientauth: azvpn_profile::ClientAuth {
+                auth_type: azvpn_profile::AuthType::Aad,
+                aad: Some(aad),
+                cert: None,
+                usernamepass: None,
+            },
+            protocolconfig: None,
+            clientconfig: None,
+            servervalidation: None,
+        };
+        assert!(config.require_fresh_signin);
+        assert_eq!(aad_cache_key(&profile), Some(CacheKey::from(&config)));
+
+        profile.clientauth.aad.as_mut().unwrap().cachesigninuser = Some(false);
+        assert_eq!(aad_cache_key(&profile), None);
+    }
+}

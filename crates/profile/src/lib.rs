@@ -167,9 +167,9 @@ impl AadConfig {
     }
 
     pub fn permits_saved_signin(&self) -> bool {
-        self.cachesigninuser != Some(false)
-            && self.disable_sso != Some(true)
-            && !self.uses_device_sso()
+        // disableSso controls interactive sign-in. The Windows broker
+        // manages its own credentials when device SSO is active.
+        self.cachesigninuser != Some(false) && !self.uses_device_sso()
     }
 
     pub fn tenant_id(&self) -> &str {
@@ -390,6 +390,9 @@ mod tests {
             .clientauth
             .aad
             .unwrap();
+        assert!(aad.permits_saved_signin());
+        aad.cachesigninuser = Some(false);
+        assert!(!aad.permits_saved_signin());
         aad.disable_sso = None;
         aad.cachesigninuser = None;
         assert!(aad.permits_saved_signin());
@@ -401,7 +404,7 @@ mod tests {
         assert_eq!(aad.permits_saved_signin(), !cfg!(windows));
         aad.disable_sso = Some(true);
         assert!(!aad.uses_device_sso());
-        assert!(!aad.permits_saved_signin());
+        assert!(aad.permits_saved_signin());
     }
 
     #[test]
