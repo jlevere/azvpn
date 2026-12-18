@@ -124,7 +124,7 @@ humansize = "2"
 humantime = "2"
 if-addrs = { workspace = true }
 # epoch-seconds → RFC 3339 for the `whoami` JWT iat/exp lines.
-jiff = "0.2"
+jiff = "1.1"
 # Embed git short-commit + build date into `azvpn --version`. Saves
 # every support exchange that starts with "what version are you on?"
 shadow-rs = { version = "1", default-features = false }
