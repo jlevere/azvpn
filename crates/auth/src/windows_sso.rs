@@ -69,5 +69,7 @@ pub async fn acquire(config: &AadConfig) -> Result<SecretString> {
             "Windows returned an empty access token".into(),
         ));
     }
-    Ok(SecretString::from(token.to_string()))
+    String::try_from(token)
+        .map(SecretString::from)
+        .map_err(|_| Error::TokenAcquisition("Windows returned an invalid UTF-16 token".into()))
 }

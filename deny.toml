@@ -18,6 +18,9 @@ ignore = [
 
 [licenses]
 version = 2
+exceptions = [
+    { crate = "xxhash-rust@0.8.21", allow = ["BSL-1.0"] },
+]
 allow = [
     "MIT",
     "Apache-2.0",

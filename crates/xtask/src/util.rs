@@ -4,6 +4,7 @@
 //! preemptively.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -34,14 +35,19 @@ pub fn signing_dir(flag: Option<&Path>) -> PathBuf {
     PathBuf::from(".config").join(SIGNING_DIR_NAME)
 }
 
-/// Compute the lowercase hex SHA-256 of a file. `std::io::copy`'s
-/// 8-KiB stack-buffer specialization is plenty for our ~7 MB
-/// artifacts; no `BufReader` ceremony needed.
+/// Compute the lowercase hex SHA-256 of a file.
 pub fn sha256_hex(path: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    std::io::copy(&mut file, &mut hasher)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    let mut buf = [0; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 const SIZE_UNITS: [(&str, u64); 3] = [
@@ -209,6 +215,17 @@ mod tests {
         assert_eq!(
             got,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        );
+    }
+
+    #[test]
+    fn sha256_includes_partial_final_chunk() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let data = vec![0x5a; 8192 + 17];
+        fs::write(tmp.path(), &data).unwrap();
+        assert_eq!(
+            sha256_hex(tmp.path()).unwrap(),
+            hex::encode(Sha256::digest(&data))
         );
     }
 

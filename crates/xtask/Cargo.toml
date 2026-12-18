@@ -33,6 +33,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # The workspace already pulls sha1 (for keyring SPI); using sha2
 # from the same maintainer (RustCrypto) keeps the dep tree small.
 sha2 = "0.11"
+hex = "0.4"
 # Decode the GitHub API response when we PUT a new formula contents
 # (we need the previous file's `sha` to update vs create).
 serde = { workspace = true }
