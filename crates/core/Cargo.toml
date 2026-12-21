@@ -38,7 +38,7 @@ socket2 = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 azvpn-tunnel-linux = { workspace = true }
-rtnetlink = "0.20.0"
+rtnetlink = "0.24.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 azvpn-tunnel-windows = { workspace = true }
